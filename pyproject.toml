@@ -17,13 +17,17 @@ dependencies = [
 where = ["src"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "--import-mode=importlib --strict-config --strict-markers"
-markers = ["metric_backend: opt-in tests using installed metric runtimes"]
+testpaths = ["tests", "scripts/tests"]
+addopts = "--import-mode=importlib --strict-config --strict-markers -m 'not gpu and not metric_backend'"
+markers = [
+    "gpu: opt-in tests requiring a GPU",
+    "metric_backend: opt-in tests using installed metric runtimes",
+]
 
 [tool.ruff]
 target-version = "py311"
 line-length = 120
+extend-exclude = ["docs/specs"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
