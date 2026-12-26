@@ -4,9 +4,9 @@
 
 | Last updated | Implementation | Main experiments | Optional work | Active stage | Next |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-23 | 0/16 complete | 0/8 complete | 0/3 complete | None | S01 |
+| 2026-12-26 | 0/16 complete | 0/8 complete | 0/3 complete | None | S01 |
 
-**Inputs to confirm for main runs** — Full Open Yap delivery, same-speaker pairing status, a separately authorized voice pool for generation, and the EmpireAI Beta account and allocation. Fixture development can proceed. No models have been downloaded or tested for this plan.
+**Inputs to confirm for main runs** — Same-speaker pairing status, a separately authorized voice pool for generation, and the EmpireAI Beta account and allocation. Fixture development can proceed. No models have been downloaded or tested for this plan.
 
 **Source of truth** — [zfsq_training_free_sq_spec.md](../specs/zfsq_training_free_sq_spec.md) defines the methodology and experiments. This plan fills in implementation details. Discuss any spec change with the user and obtain approval before editing it.
 
@@ -92,7 +92,7 @@ Each frame occupies **one LM position**. All arms share unmodified starting chec
 | `scripts/tests/` | Tests for scripts and experimental workflows. |
 | `docs/specs/` | Specifications, protocols and preliminary validation materials. |
 | `docs/plans/` | Implementation plans and stage records, including this file. |
-| `open-yap-1k/` | User's copy of the Open Yap 1k dataset. |
+| `open-yap-1k/` | User's full delivery of the Open Yap 1k dataset. |
 
 Keep build metadata at the repository root. Limit package discovery to `src/`. Experiments import the installed quantizer. Store generated data, caches and outputs outside both the source tree and planning directory.
 
@@ -100,7 +100,7 @@ Keep build metadata at the repository root. Limit package discovery to `src/`. E
 
 | Environment | Work |
 | --- | --- |
-| **Local** | Research server without SLURM. Development, automated tests, S01–S15, S16 generation checks, R01–R02, R07–R08 and X01–X02. |
+| **Local** | Research server without SLURM. Development, automated tests, S01–S15, S16 generation checks, R01–R02, R07–R08 and X01–X02. A small number of GPUs should be available for local experiments. |
 | **EmpireAI Beta** | Bare-metal SLURM with Miniconda. S16 distributed checks, R03–R06 training and optional X03 training. Use the test partition for preparation. |
 
 **The user** authenticates, enters account details, transfers files by SFTP and submits jobs. Do not handle credentials or submit jobs. Prepare reproducible scripts, external Accelerate configs, staging manifests, verification commands and restart instructions.

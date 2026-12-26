@@ -57,9 +57,9 @@
 - In the project environment, run `python -m ruff check .`,
   `python -m ruff format --check .`, and `python -m pytest`.
 
-## GPU etiquette
+## Local GPU etiquette
 
-- Assume you are working on a development server with shared GPU resources.
+- When working locally, you may be using a development server with shared GPU resources.
   before running anything on a GPU (inference, smoke tests, GPU-bound unit tests)
   make sure to run `nvidia-smi` first. Select the GPU with no (or least) usage and
   restrict your run to it using the `CUDA_VISIBLE_DEVICES` environment variable.
