@@ -11,6 +11,16 @@ requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
+
+]
+
+[project.optional-dependencies]
+experiments = [
+
+]
+dev = [
+    "pytest>=8",
+    "ruff>=0.9",
 ]
 
 [tool.setuptools.packages.find]
