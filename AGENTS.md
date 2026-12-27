@@ -79,6 +79,11 @@
 - Documentation should be self-contained. Do not assume the reader will have prior context
   from agent chat logs.
 
+### User Review
+
+- When the user requests changes in a review, it is not necessary to maintain backward compatibility 
+  with previous versions of the code or previous run outputs unless explicitly required.
+
 ## Git etiquette
 
 - Do not commit to git unless explicitly requested.
