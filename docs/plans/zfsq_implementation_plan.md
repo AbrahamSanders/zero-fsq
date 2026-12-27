@@ -1,12 +1,12 @@
 # ZFSQ implementation plan and record
 
-**Global status — Design agreed. Implementation has not started.**
+**Global status — S01 complete. The local stack and run records are ready for S02 and S04.**
 
 | Last updated | Implementation | Main experiments | Optional work | Active stage | Next |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-26 | 0/16 complete | 0/8 complete | 0/3 complete | None | S01 |
+| 2026-12-26 | 1/16 complete | 0/8 complete | 0/3 complete | None | S02, S04 |
 
-**Inputs to confirm for main runs** — Same-speaker pairing status, a separately authorized voice pool for generation, and the EmpireAI Beta account and allocation. Fixture development can proceed. No models have been downloaded or tested for this plan.
+**Inputs to confirm for main runs** — Same-speaker pairing status, a separately authorized voice pool for generation, and the EmpireAI Beta account and allocation. Fixture development can proceed. Local has tested the public 0.6B Base checkpoint and its tokenizer.
 
 **Source of truth** — [zfsq_training_free_sq_spec.md](../specs/zfsq_training_free_sq_spec.md) defines the methodology and experiments. This plan fills in implementation details. Discuss any spec change with the user and obtain approval before editing it.
 
@@ -16,7 +16,7 @@ Relative links assume the `zero-fsq` layout. In the standalone planning director
 
 | Stage | Deliverable | Requires | Status |
 | --- | --- | --- | --- |
-| [S01](#s01-pin-the-stack-and-define-run-records) | Pin the stack and define run records | — | Planned |
+| [S01](#s01-pin-the-stack-and-define-run-records) | Pin the stack and define run records | — | Done |
 | [S02](#s02-validate-vibevoice-and-the-reference-zfsq) | Validate VibeVoice and the reference ZFSQ | S01 | Planned |
 | [S03](#s03-build-the-reconstruction-sweep) | Build the reconstruction sweep | S02 | Planned |
 | [S04](#s04-prepare-open-yap-conversations-and-timelines) | Prepare Open Yap conversations and timelines | S01 | Planned |
@@ -133,7 +133,11 @@ Use EmpireAI’s [hardware overview](https://empireai.freshdesk.com/support/solu
 
 **Acceptance.** Build the wheel, inspect its contents and dependency metadata, and test core imports in isolation. On Local, round-trip 0.6B Base and its tokenizer in the shared environment. Verify deterministic fixture IDs and stale-cache rejection after a relevant config change. Save runnable commands.
 
-**Record** — [Pending](#stage-record).
+**Implementation notes** — 2026-12-26. Started from `810342c` with the planning spec hash confirmed. The wheel exports `ZeroFSQ` with unit or supplied scales. The [pins and loader](../../scripts/stack.py) and [run records](../../scripts/records.py) live outside the wheel. Follow the [experiment guide](../experiments.md) for exact setup, isolation and replay commands. Local evidence under `~/zfsq-runs/s01/` includes `verified/run.json` (key `3e979250c68e` prefix) and `wheel-z9lyEthI/zero_fsq-0.1.0-py3-none-any.whl`. Next, S02 adds codec calibration and streaming checks. S04 can start independently on fixtures.
+
+**Test results** — Local Python 3.12.13, AMD EPYC 9335, four CPU threads, zero GPUs. Both Ruff checks and `python -m pip check` passed. `python -m pytest` passed 13 tests and `python -m pytest -m integration` passed two. The 0.6B Base round trip passed online and offline with 151,669 fast tokenizer entries, eight unchanged prompt IDs and zero maximum absolute FP32 logit error. VibeVoice, Cohere ASR v2 and Nemotron 3 Diarization resolved through their auto classes on `meta`. Their real weights and the larger Qwen checkpoints were outside this check. CI's other Python versions were not run locally.
+
+**Review settlements** — The installed Qwen3 source matched the recorded Transformers 5.27.1 commit. Inspection found only the core package and distribution metadata, with PyTorch the sole unconditional dependency. The isolated CPU install worked without NumPy or experiment packages. An initial exact comparison at unit scale differed by 5.96×10⁻⁸. Centering the grid before scaling gave exact outputs 0, 1, 3, 3 for indices 12, 20, 24, 24. Rechecked deterministic recording IDs, Trainer state recovery, Datasets fingerprints and refusal to reuse or overwrite stale records. No S01 findings remain open.
 
 ### S02 Validate VibeVoice and the reference ZFSQ
 

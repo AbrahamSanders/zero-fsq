@@ -220,3 +220,21 @@ Qwen3*
 *.wav
 *.mp3
 *.flac
+
+# Local experiment data, model weights and run records
+runs/
+artifacts/
+checkpoints/
+checkpoint-*/
+wandb/
+*.safetensors
+*.bin
+*.pth
+*.gguf
+*.arrow
+*.parquet
+*.jsonl
+*.npy
+*.npz
+run.json
+trainer_state.json

@@ -10,26 +10,23 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = [
+dependencies = ["torch>=2.0"]
+dynamic = ["optional-dependencies"]
 
-]
-
-[project.optional-dependencies]
-experiments = [
-
-]
-dev = [
-    "pytest>=8",
-    "ruff>=0.9",
-]
+[tool.setuptools.dynamic.optional-dependencies]
+experiments = {file = ["scripts/requirements.txt"]}
+dev = {file = ["scripts/requirements-dev.txt"]}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["zero_fsq", "zero_fsq.*"]
+namespaces = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "scripts/tests"]
-addopts = "--import-mode=importlib --strict-config --strict-markers -m 'not gpu and not metric_backend'"
+addopts = "--import-mode=importlib --strict-config --strict-markers -m 'not gpu and not metric_backend and not integration'"
 markers = [
+    "integration: opt-in tests requiring experiment dependencies and model snapshots",
     "gpu: opt-in tests requiring a GPU",
     "metric_backend: opt-in tests using installed metric runtimes",
 ]
