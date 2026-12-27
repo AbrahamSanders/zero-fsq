@@ -3,47 +3,61 @@
 Run these commands at the checkout root with Python 3.11 or newer. The
 [`experiments` extra](../scripts/requirements.txt) pins the shared stack.
 The [development extra](../scripts/requirements-dev.txt) supplies pytest and Ruff.
-Both come from the same files on Local and EmpireAI Beta.
-
-## Check the experiment stack
+Use both on Local and EmpireAI Beta.
 
 ```bash
 python -m pip install -e '.[experiments,dev]'
 python -m pip check
-export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4
-root="$HOME/zfsq-runs/s01"
-python -m scripts.check_stack --output-dir "$root/verified"
 ```
 
-The first run downloads the public 0.6B Base weights and tokenizer to the
-Hugging Face cache (about 1.2 GB). Allow another 2.5 GB for the temporary
-FP32 copy. Keep both the cache and output directory outside the checkout.
-The check saves and reloads both components locally, verifies the fast
-vocabulary, token IDs and decoded text, and requires identical finite logits.
-It writes `$root/verified/run.json` and removes the temporary copy.
-
-The same command constructs VibeVoice, Cohere ASR v2 and Nemotron 3
-Diarization through the Transformers auto classes on PyTorch's `meta` device.
-This verifies class dispatch without downloading those weights or scoring audio.
 The [snapshot list and loader](../scripts/stack.py) pair each Qwen3 Base model
 with the tokenizer from the same commit. Use `load_qwen()` for development
 and `load_qwen(MAIN)` for the main comparison. Keep the Transformers release
 and its [source commit](https://github.com/huggingface/transformers/commit/7c10499824af65dad91c0f7e0122ab6282d5994c)
 together when updating the pins.
 
-With the snapshot cached, repeat the check offline and run both test groups.
+## Check the experiment stack
+
+External dependencies use their libraries' native caches. The Qwen loader
+respects the environment's Hugging Face cache settings, including the
+default `HF_HOME`. All runs can reuse the same pinned snapshot.
+
+On Local, download the 0.6B Base model and fast tokenizer (about 1.2 GB)
+once if the pinned revision is missing from the Hub cache.
 
 ```bash
-export HF_HUB_OFFLINE=1
-python -m scripts.check_stack --local-files-only --output-dir "$root/verified"
-python -m pytest
-python -m pytest -m integration
+CUDA_VISIBLE_DEVICES="" python -c "from scripts.stack import load_qwen; load_qwen()"
 ```
 
-The default tests use synthetic inputs. The opt-in tests use the cached 0.6B
-snapshot and exercise Datasets and Trainer state persistence.
+Run the same offline CPU checks on Local or inside an EmpireAI Beta
+`beta_test` job. On Beta, first stage the pinned snapshot in the Hub cache
+used by the job. Preserve its relative links and target files during transfer.
+
+```bash
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 HF_HUB_OFFLINE=1 \
+    python -m pytest -m integration scripts/tests/test_stack.py -v
+```
+
+The [stack tests](../scripts/tests/test_stack.py) check installed versions and
+construct VibeVoice, Cohere ASR v2 and Nemotron 3 Diarization on PyTorch's
+`meta` device without loading their weights. The Qwen test exports the model
+and tokenizer, reloads them locally and requires matching vocabulary,
+token IDs, decoded text and finite, identical FP32 logits. Allow 2.5 GB for
+the temporary export under `runs/`. Pytest removes it after the test.
+
+To save a test report, append `--junitxml=runs/s01/stack.xml` to the pytest
+command. Stack checks do not create experiment records. Run
+`python -m pytest -m integration` to include Datasets and Trainer state
+persistence. GPU and distributed checks are covered in
+[S16](plans/zfsq_implementation_plan.md#s16-qualify-distributed-training-and-inference).
 
 ## Use a run record
+
+A run executes an experiment with specific inputs and settings. Give it
+a directory under the checkout's Git-ignored `runs/`, such as
+`runs/s03/pink-probe/`. Keep its `run.json`, metrics, checkpoints and
+outputs together. Use `runs/cache/` for project-generated data shared across
+runs, such as precomputed codec features.
 
 Use [`RunInputs`](../scripts/records.py) to capture resolved settings, named seeds,
 data fingerprints, model repositories and revisions, precision and software.
@@ -69,42 +83,3 @@ saved inputs and cache key against the current inputs. A mismatch raises
 `ValueError` on read or update. Use a new directory when inputs change.
 Moving a run or updating progress leaves its key unchanged. See the
 [resume tests](../scripts/tests/test_records.py) for examples.
-
-## Inspect the core wheel in isolation
-
-The following Linux check installs CPU PyTorch and the wheel into a fresh
-directory. Python's `-IS` flags isolate the check from the editable install,
-checkout and environment packages.
-
-```bash
-root="$HOME/zfsq-runs/s01"
-mkdir -p "$root"
-work=$(mktemp -d "$root/wheel-XXXXXXXX")
-python -m pip wheel --no-deps -w "$work" .
-unzip -l "$work"/zero_fsq-*.whl
-unzip -p "$work"/zero_fsq-*.whl '*.dist-info/METADATA' | grep -E '^(Requires-|Provides-)'
-python -m pip install --target "$work/core" --index-url https://download.pytorch.org/whl/cpu \
-    'torch==2.16.0' "$work"/zero_fsq-*.whl
-python -IS - "$work/core" <<'PY'
-import importlib.util
-import pathlib
-import sys
-
-sys.path.insert(0, sys.argv[1])
-import torch
-import zero_fsq
-from zero_fsq import ZeroFSQ
-
-assert pathlib.Path(zero_fsq.__file__).is_relative_to(sys.argv[1])
-assert all(importlib.util.find_spec(p) is None for p in ("transformers", "scripts", "datasets", "accelerate"))
-q = ZeroFSQ(num_channels=4)
-x = torch.tensor([[0., 1., 3., 4.]])
-codes = q.encode(x)
-restored = q.decode(codes)
-assert codes.tolist() == [[12, 20, 24, 24]]
-assert restored.tolist() == [[0., 1., 3., 3.]]
-PY
-```
-
-Expect only `zero_fsq/` and distribution metadata in the wheel. PyTorch is
-the only unconditional dependency. The other requirements carry extra markers.

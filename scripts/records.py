@@ -6,9 +6,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from scripts import RUNS_DIR
 from scripts.stack import Checkpoint
 
-_CHECKOUT = Path(__file__).resolve().parents[1]
 _SCHEMA = 1
 
 
@@ -64,14 +64,14 @@ def save_run(
     state: dict[str, Any],
     history: list[dict[str, Any]],
 ) -> Path:
-    """Atomically save progress from one writer, refusing to overwrite a different run.
+    """Atomically save progress under runs/, refusing to overwrite a different run.
 
-    Pass a checkpoint reference and cursor as state. Trainer runs can pass
+    Use one writer per directory. Pass a checkpoint reference and cursor as state. Trainer runs can pass
     TrainerState.log_history directly and leave optimizer and RNG data in the checkpoint.
     """
     output_dir = output_dir.resolve()
-    if output_dir.is_relative_to(_CHECKOUT):
-        raise ValueError("Choose an output directory outside the checkout")
+    if not output_dir.is_relative_to(RUNS_DIR):
+        raise ValueError(f"Choose an output directory under {RUNS_DIR}")
     path = output_dir / "run.json"
     if path.exists():
         load_run(output_dir, inputs)

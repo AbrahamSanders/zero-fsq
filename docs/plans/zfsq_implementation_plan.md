@@ -4,13 +4,13 @@
 
 | Last updated | Implementation | Main experiments | Optional work | Active stage | Next |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-26 | 1/16 complete | 0/8 complete | 0/3 complete | None | S02, S04 |
+| 2026-12-27 | 1/16 complete | 0/8 complete | 0/3 complete | None | S02, S04 |
 
 **Inputs to confirm for main runs** — Same-speaker pairing status, a separately authorized voice pool for generation, and the EmpireAI Beta account and allocation. Fixture development can proceed. Local has tested the public 0.6B Base checkpoint and its tokenizer.
 
 **Source of truth** — [zfsq_training_free_sq_spec.md](../specs/zfsq_training_free_sq_spec.md) defines the methodology and experiments. This plan fills in implementation details. Discuss any spec change with the user and obtain approval before editing it.
 
-Relative links assume the `zero-fsq` layout. In the standalone planning directory the spec and supporting files sit beside this plan. The planning spec’s SHA-256 is `41e683e2e2d89e4e7cc23065dcb054298e25ebcf10b7a80c860901c90d9cd1e3`.
+Relative links assume the `zero-fsq` layout. The specification’s SHA-256 is `3c2f004bcdb38ffd2a20ae4a7b377afc9ed17be10882ffaa6018ae3dfa5957a5`.
 
 ## Stage ledger
 
@@ -93,8 +93,11 @@ Each frame occupies **one LM position**. All arms share unmodified starting chec
 | `docs/specs/` | Specifications, protocols and preliminary validation materials. |
 | `docs/plans/` | Implementation plans and stage records, including this file. |
 | `open-yap-1k/` | User's full delivery of the Open Yap 1k dataset. |
+| `runs/` | Git-ignored experiment outputs, checkpoints, acceptance artifacts and caches of project-generated data. |
 
-Keep build metadata at the repository root. Limit package discovery to `src/`. Experiments import the installed quantizer. Store generated data, caches and outputs outside both the source tree and planning directory.
+Keep all project content under the checkout root. Keep build metadata at the root and limit package discovery to `src/`. Experiments import the installed quantizer. Give each run its own directory under `runs/` and share project-generated data under `runs/cache/`. Follow the [Open Yap layout](../../open-yap-1k/README.md) for the dataset's `processed/` mirror.
+
+Use native library caches for external dependencies. For Hugging Face Hub downloads, leave `HF_HOME` and the cache directory at their environment defaults. Pin model and tokenizer revisions independently of the cache location.
 
 ### Execution environments and handoffs
 
@@ -105,7 +108,7 @@ Keep build metadata at the repository root. Limit package discovery to `src/`. E
 
 **The user** authenticates, enters account details, transfers files by SFTP and submits jobs. Do not handle credentials or submit jobs. Prepare reproducible scripts, external Accelerate configs, staging manifests, verification commands and restart instructions.
 
-1. **Stage inputs.** Before launch, verify destination fingerprints for code, dependency manifests, model and tokenizer snapshots, data and caches. Use configurable roots under `/projects` for durable inputs and checkpoints and `/ddn/scratch` for regenerable data.
+1. **Stage inputs.** Place the Beta checkout under `/projects` for durable storage. Preserve checkout-relative paths for project files and stage external snapshots in the native library caches used by the job. Verify destination fingerprints for code, dependency manifests, model and tokenizer snapshots, data and caches. Run the [offline stack checks](../experiments.md#check-the-experiment-stack) in a `beta_test` job before qualification.
 2. **Track jobs.** Distinguish scripts ready for submission, submitted jobs and verified outcomes. Use `Waiting` during handoffs. Inspect the user’s latest logs, manifests and checkpoints before retrying or closing a stage.
 3. **Return results.** Have the user return consolidated weights, exports, metadata and evidence by SFTP to Local for verification, generation and reporting. Keep resumable checkpoints on EmpireAI Beta.
 
@@ -133,11 +136,19 @@ Use EmpireAI’s [hardware overview](https://empireai.freshdesk.com/support/solu
 
 **Acceptance.** Build the wheel, inspect its contents and dependency metadata, and test core imports in isolation. On Local, round-trip 0.6B Base and its tokenizer in the shared environment. Verify deterministic fixture IDs and stale-cache rejection after a relevant config change. Save runnable commands.
 
-**Implementation notes** — 2026-12-26. Started from `810342c` with the planning spec hash confirmed. The wheel exports `ZeroFSQ` with unit or supplied scales. The [pins and loader](../../scripts/stack.py) and [run records](../../scripts/records.py) live outside the wheel. Follow the [experiment guide](../experiments.md) for exact setup, isolation and replay commands. Local evidence under `~/zfsq-runs/s01/` includes `verified/run.json` (key `3e979250c68e` prefix) and `wheel-z9lyEthI/zero_fsq-0.1.0-py3-none-any.whl`. Next, S02 adds codec calibration and streaming checks. S04 can start independently on fixtures.
+**Implementation notes** — 2026-12-26. Started from `810342c` with the planning spec hash confirmed. The wheel exports `ZeroFSQ` with unit or supplied scales. The [pins and loader](../../scripts/stack.py) and [run records](../../scripts/records.py) live outside the wheel. See the [experiment guide](../experiments.md) and [package testing guide](../package_testing.md) for reproducible commands. S02 adds codec calibration and streaming checks. S04 can start independently on fixtures.
+
+2026-12-27. Moved the original S01 evidence to `runs/s01/`, preserving the key of `verified/run.json` (prefix `3e979250c68e`) and the wheel checksum in `wheel-z9lyEthI/`. The [stack integration tests](../../scripts/tests/test_stack.py) now run directly through pytest. The original JSON record is historical. Subsequent checks can save a pytest report with `--junitxml=runs/s01/stack.xml`.
 
 **Test results** — Local Python 3.12.13, AMD EPYC 9335, four CPU threads, zero GPUs. Both Ruff checks and `python -m pip check` passed. `python -m pytest` passed 13 tests and `python -m pytest -m integration` passed two. The 0.6B Base round trip passed online and offline with 151,669 fast tokenizer entries, eight unchanged prompt IDs and zero maximum absolute FP32 logit error. VibeVoice, Cohere ASR v2 and Nemotron 3 Diarization resolved through their auto classes on `meta`. Their real weights and the larger Qwen checkpoints were outside this check. CI's other Python versions were not run locally.
 
+2026-12-27. Repeated the checks on the same local CPU setup. Both Ruff checks and `python -m pip check` passed. The default and integration suites passed 13 and four tests respectively. The three targeted stack checks passed offline (`runs/s01/stack.xml`). The rebuilt wheel in `runs/s01/wheel-pFlSJAKE/` passed isolated installation and encode/decode checks. Beta execution remains pending.
+
 **Review settlements** — The installed Qwen3 source matched the recorded Transformers 5.27.1 commit. Inspection found only the core package and distribution metadata, with PyTorch the sole unconditional dependency. The isolated CPU install worked without NumPy or experiment packages. An initial exact comparison at unit scale differed by 5.96×10⁻⁸. Centering the grid before scaling gave exact outputs 0, 1, 3, 3 for indices 12, 20, 24, 24. Rechecked deterministic recording IDs, Trainer state recovery, Datasets fingerprints and refusal to reuse or overwrite stale records. No S01 findings remain open.
+
+2026-12-27. User review retained the quantizer, unit-scale initialization and stream keys. The §2 reference decoder now uses the centered FP32 grid described in the accompanying note. Its outputs matched the package exactly at every index for L=3…64 with FP32, FP16 and BF16 outputs. The run writer now keeps outputs under `runs/`, and the tests check that directory symlinks cannot redirect a run outside it.
+
+2026-12-27. Restored native library caching for external dependencies. After removing the redundant checkout-local Hub links, the pinned Qwen model and tokenizer passed the offline round trip from the default Hugging Face cache. The S01 artifacts remain under `runs/s01/`.
 
 ### S02 Validate VibeVoice and the reference ZFSQ
 
@@ -160,7 +171,7 @@ Use EmpireAI’s [hardware overview](https://empireai.freshdesk.com/support/solu
 
 **Requires** S02  ·  **Spec** §§1–2 and §4 “Quantizer Validation”
 
-Start with a small sweep and plots. Preserve [si_sdri.py](../specs/si_sdri.py) and the four preliminary `sisdri_vs_L_*.png` plots in `docs/specs/`. For S03 and R01, require an explicit output root outside the checkout and planning directory. Write manifests, caches, intermediate scores, aggregates and figures there.
+Start with a small sweep and plots. Preserve [si_sdri.py](../specs/si_sdri.py) and the four preliminary `sisdri_vs_L_*.png` plots in `docs/specs/`. For S03 and R01, require an explicit output directory under `runs/`. Write manifests, caches, intermediate scores, aggregates and figures there.
 
 1. **Sampling.** Use Datasets to sample the unbalanced training split of [agkphysics/AudioSet](https://huggingface.co/datasets/agkphysics/AudioSet) with a fixed seed. Freeze a versioned mapping from ontology IDs to disjoint speech, music and environmental sound categories. Reject ambiguous or unmapped clips, deduplicate video IDs and log exclusions. Fill each 10 h quota in sampled order by decoded duration. Trim only the last clip if needed.
 2. **Scoring.** Adapt only the preliminary script’s zero-mean SI-SDR calculation in `scripts/`. Importing the script launches its sweep. Cache each clip’s valid samples or stable source, continuous latents and continuous reconstruction score. Measure both SI-SDR scores against **the same original waveform**. Report quantized minus continuous SI-SDR in dB. Align once, remove only known codec padding and log silent or invalid references.
@@ -462,7 +473,7 @@ Use small authorized fixtures with the main 1.7B Base model shapes.
 
 **Requires** S03  ·  **Spec** §§1–2 and §4 “Quantizer Validation”
 
-Freeze S03’s sampled manifest and calibration sets. Verify decoded quotas, run each unique cell in resumable shards and write domain tables and curves to S03’s external output root.
+Freeze S03’s sampled manifest and calibration sets. Verify decoded quotas, run each unique cell in resumable shards and write domain tables and curves to the R01 directory under `runs/` using S03’s layout.
 
 **Acceptance.** Account for 10 h each of speech, music and environmental audio, all 62 levels and every S03 condition. Report mean, SD, valid counts, exclusions and in-sample flags. Highlight L=25, r=3 and the original r=1 linear reference. Discuss range sensitivity without recalibrating M1. Record Local run IDs, manifest fingerprints and output paths. Verify the preliminary script and plots are unchanged.
 

@@ -28,8 +28,10 @@ python -m pip install -e '.[experiments,dev]'
 python -m pip install -e '.[dev]'
 ```
 
-The core package requires only PyTorch. The [experiment guide](docs/experiments.md)
-explains how to check the pinned models, inspect a wheel and resume from a run record.
+The core package requires only PyTorch. The [package testing guide](docs/package_testing.md)
+explains how to verify the wheel in isolation. The [experiment guide](docs/experiments.md)
+covers the pinned models, stack checks and run records. Experiment outputs and
+acceptance artifacts stay in the checkout's Git-ignored `runs/` directory.
 
 ## Basic use
 

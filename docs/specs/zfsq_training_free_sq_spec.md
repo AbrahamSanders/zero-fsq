@@ -115,10 +115,13 @@ Thus $r=3$ corresponds to $\alpha=0.75$. The synthetic probe determines $s_i$. W
    For each level $k=0,\ldots,L-1$, recover its compressed value $u_k$ and apply the inverse softsign to obtain the reconstruction value $v_{i,k}$.
 
    $$
-   u_k=\left(\frac{2k}{L-1}-1\right)\alpha,\qquad
+   u_k=\left(\frac{2k}{L-1}-1\right)\alpha
+      =\bigl(2k-(L-1)\bigr)\frac{\alpha}{L-1},\qquad
    v_{i,k}=\frac{s_i u_k}{1-|u_k|},\qquad
    \hat z_i=v_{i,c_i}.
    $$
+
+   The two expressions for $u_k$ are algebraically equivalent. The implementation centers the index before scaling to avoid rounding the intermediate fraction $2k/(L-1)$. With $L=25$ and $\alpha=0.75$, the scale factor is exactly $1/32$, so every compressed grid point is exactly representable in FP32. For example, $u_{20}=(40-24)/32=0.5$.
 
    Setting $\alpha=0.75$ keeps $1-|u_k|\geq0.25$ and bounds the reconstructed magnitude at $3s_i$. For example, $z_i=s_i$ maps to index 20 and reconstructs exactly. Both $3s_i$ and $4s_i$ map to index 24 and reconstruct as $3s_i$. The inverse recovers the selected grid value, while the original value may have been rounded or clipped.
 
@@ -168,9 +171,11 @@ class ZeroFSQ(torch.nn.Module):
 
     def decode(self, indices: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         """indices: [..., D] int64 -> [..., D] float de-quantized latent"""
-        s = self.scales.to(device=indices.device, dtype=dtype)
-        y_hat = ((indices.to(dtype=dtype) / (self.num_levels - 1)) * 2.0 - 1.0) * self.alpha
-        return (s * y_hat) / (1.0 - y_hat.abs())
+        s = self.scales.to(device=indices.device, dtype=torch.float32)
+        centered = 2 * indices.float() - (self.num_levels - 1)
+        y_hat = centered * (self.alpha / (self.num_levels - 1))
+        reconstructed = (s * y_hat) / (1.0 - y_hat.abs())
+        return reconstructed.to(dtype=dtype)
 ```
 
 ---
