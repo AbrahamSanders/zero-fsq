@@ -1,10 +1,10 @@
 # ZFSQ implementation plan and record
 
-**Global status — S01 complete. The local stack and run records are ready for S02 and S04.**
+**Global status — S01 and S02 complete. The reconstruction sweep and conversation timeline work can start.**
 
 | Last updated | Implementation | Main experiments | Optional work | Active stage | Next |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-27 | 1/16 complete | 0/8 complete | 0/3 complete | None | S02, S04 |
+| 2026-12-27 | 2/16 complete | 0/8 complete | 0/3 complete | None | S03, S04 |
 
 **Inputs to confirm for main runs** — Same-speaker pairing status, a separately authorized voice pool for generation, and the EmpireAI Beta account and allocation. Fixture development can proceed. Local has tested the public 0.6B Base checkpoint and its tokenizer.
 
@@ -17,7 +17,7 @@ Relative links assume the `zero-fsq` layout. The specification’s SHA-256 is `3
 | Stage | Deliverable | Requires | Status |
 | --- | --- | --- | --- |
 | [S01](#s01-pin-the-stack-and-define-run-records) | Pin the stack and define run records | — | Done |
-| [S02](#s02-validate-vibevoice-and-the-reference-zfsq) | Validate VibeVoice and the reference ZFSQ | S01 | Planned |
+| [S02](#s02-validate-vibevoice-and-the-reference-zfsq) | Validate VibeVoice and the reference ZFSQ | S01 | Done |
 | [S03](#s03-build-the-reconstruction-sweep) | Build the reconstruction sweep | S02 | Planned |
 | [S04](#s04-prepare-open-yap-conversations-and-timelines) | Prepare Open Yap conversations and timelines | S01 | Planned |
 | [S05](#s05-compile-examples-and-define-the-vocabulary) | Compile examples and define the vocabulary | S02, S04 | Planned |
@@ -165,7 +165,23 @@ Use EmpireAI’s [hardware overview](https://empireai.freshdesk.com/support/solu
 - Compare whole-clip results with chunked encoding and framewise decoding. Check the first and last frames, length, cache reset and scale reload. Never trim individual chunks to hide drift.
 - Install the wheel in a clean PyTorch environment without experimental dependencies or Transformers. Test `from zero_fsq import ZeroFSQ` and encode/decode. Confirm the wheel contains no experimental modules.
 
-**Record** — [Pending](#stage-record).
+**Implementation notes** — 2026-12-27. Started from `06daab4` with the specification hash confirmed. The [quantizer](../../src/zero_fsq/quantizer.py) calibrates from one seeded probe. The [adapter](../../scripts/codec.py) checks the pinned codec's native channels-last layout and uses independent caches per recording. The [calibration script](../../scripts/calibrate.py) saves and verifies the reusable record. See the [experiment guide](../experiments.md#calibrate-and-check-vibevoice) for commands and a streaming example.
+
+Ran `python -m scripts.calibrate runs/s02/calibration --offline` with the default seed 0. The 720,000-sample probe produced 225 frames. Use `runs/s02/calibration/run.json` for M1 and S03. Its calibration fingerprint starts with `74a6b9ddf167` and the probe SHA-256 starts with `1d0f56035c53`. A second run in `runs/s02/recheck/` reproduced both hashes and all 64 FP32 scales exactly.
+
+**Test results** — Local Python 3.12.13, PyTorch 2.16.0, Transformers 5.27.1, AMD EPYC 9335, four CPU threads, zero GPUs. Both Ruff checks, `python -m pip check`, `python -m pytest` (25 passed) and `python -m pytest -m integration -v -o junit_logging=all -rP --junitxml=runs/s02/integration.xml` (six passed offline) passed. The [isolated wheel check](../package_testing.md#inspect-the-core-wheel-in-isolation) in `runs/s02/wheel-6YzCOmdw/` found only the core package and metadata. Import, synthetic calibration and encode/decode passed with CPU PyTorch without NumPy or Transformers. GPU runs and the other CI Python versions were outside this check.
+
+The [64-frame fixture](../../scripts/tests/test_vibevoice.py) encoded 204,677 valid samples in chunks of 19, 44 and one frame, appending 123 zeros at the end. All 4,096 indices matched. Both decoders returned all 204,800 samples. Encoder and decoder cache resets had zero error. See `runs/s02/streaming.xml` for boundary errors.
+
+| Comparison | Maximum absolute error | Acceptance |
+| --- | --- | --- |
+| FP32 encoder | 9.54×10⁻⁶ | Absolute and relative tolerances 10⁻⁵ |
+| FP32 continuous playback | 1.62×10⁻⁵ | Absolute 2×10⁻⁵, relative 10⁻⁵. Relative RMS 3.97×10⁻⁶ < 10⁻⁵ |
+| FP32 M1 playback | 1.10×10⁻⁵ | Same playback limits. Relative RMS 4.91×10⁻⁶ < 10⁻⁵ |
+| FP32 summed vs direct projection | 6.68×10⁻⁶ | Absolute and relative tolerances 10⁻⁵ |
+| BF16 summed vs direct BF16 projection | 0.125 | Relative RMS 0.384% < 1% |
+
+**Review settlements** — 2026-12-27. At the initial FP32 absolute and relative tolerances of 10⁻⁵, three M1 samples exceeded the limit (`runs/s02/initial.xml`). Repeating the same comparison in FP64, including RMS normalization in the diagnostic process, reduced the peak to 4.99×10⁻¹⁴ (`python - < runs/s02/check_roundoff.py`, `runs/s02/roundoff-final.txt`). This isolated numerical roundoff. Before retesting, raised only the waveform absolute tolerance and added the relative RMS limit above. No chunk trimming or model changes were needed. Use the FP32 projection limits and the separate 1% BF16 relative RMS limit for S12's projection checks. The seeded 64→128 affine fixture sets the tolerance in advance of real exports. Checked every grid point for L=3…64, square layouts, stale records and exact scale reload. No S02 findings remain open.
 
 ### S03 Build the reconstruction sweep
 

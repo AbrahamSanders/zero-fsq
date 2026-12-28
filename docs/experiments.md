@@ -47,9 +47,87 @@ the temporary export under `runs/`. Pytest removes it after the test.
 
 To save a test report, append `--junitxml=runs/s01/stack.xml` to the pytest
 command. Stack checks do not create experiment records. Run
-`python -m pytest -m integration` to include Datasets and Trainer state
-persistence. GPU and distributed checks are covered in
+`python -m pytest -m integration` to include Datasets, Trainer state
+persistence and the [VibeVoice checks](#calibrate-and-check-vibevoice).
+Cache both pinned models first. GPU and distributed checks are covered in
 [S16](plans/zfsq_implementation_plan.md#s16-qualify-distributed-training-and-inference).
+
+## Calibrate and check VibeVoice
+
+Create the shared M1 calibration on CPU from the pinned
+[`microsoft/VibeVoice-AcousticTokenizer`](../scripts/stack.py). The first run
+downloads the weights into the native Hub cache. Add `--offline` when the
+snapshot is already available.
+
+```bash
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 \
+    python -m scripts.calibrate runs/s02/calibration --seed 0
+```
+
+The [calibration script](../scripts/calibrate.py) passes one 30 s probe to
+the frozen encoder with sampling disabled. The 720,000 samples yield
+225 frames. [Section 2](specs/zfsq_training_free_sq_spec.md#2-quantizer-implementation-specification)
+defines the filter, standard deviation and per-channel quantile.
+The [run record](#use-a-run-record) stores the seed, codec revision, FP32
+precision, grid settings, SHA-256 of the probe bytes and 64 FP32 scales.
+Use `state.fingerprint` to identify this exact calibration in downstream
+caches. Repeating the command validates and reuses the record. Use a new
+directory for a different seed or codec revision.
+
+Load the same record on every shard or rank, including for ordinal loss and
+export. The loader checks the pinned stack and requires no codec weights.
+
+```python
+from pathlib import Path
+from scripts.calibrate import load_calibration
+
+quantizer = load_calibration(Path("runs/s02/calibration"), seed=0)
+```
+
+The [codec adapter](../scripts/codec.py) accepts 24 kHz mono floating-point
+audio shaped `[B, 1, samples]`. Each hop of 3,200 samples produces one frame
+at 7.5 Hz. The native layout is `[B, frames, 64]` even for 64 frames.
+For a whole recording, call `codec.encode(audio)` without a stream.
+For chunks, allocate a fresh `CodecStream` for each recording and keep it
+across calls, including any intervening text. All chunks except the last
+must contain whole hops. This example uses the quantizer above and a
+synthetic clip with one complete hop and one partial hop.
+
+```python
+import torch
+from scripts.codec import CodecStream, load_codec
+from scripts.records import recording_id
+
+codec = load_codec(local_files_only=True)
+stream = CodecStream(recording_id("fixture", "mix"))
+audio = torch.randn(1, 1, 5000, generator=torch.Generator().manual_seed(42)) * 0.08
+first_chunk, last_chunk = audio.split([3200, 1800], dim=-1)
+first = codec.encode(first_chunk, stream=stream)
+last = codec.encode(last_chunk, stream=stream, final=True)
+valid_samples = first.valid_samples + last.valid_samples
+latents = torch.cat([first.latents, last.latents], dim=1)
+indices = quantizer.encode(latents)
+frames = quantizer.decode(indices)
+blocks = [codec.decode(frame, stream=stream) for frame in frames.split(1, dim=1)]
+waveform = torch.cat(blocks, dim=-1)
+restored = waveform[..., :valid_samples]
+assert restored.shape == audio.shape
+```
+
+The encoder and decoder keep separate caches. Remove final right padding
+once after concatenation. For generated frames, keep all decoded samples.
+
+Run the [offline comparison](../scripts/tests/test_vibevoice.py) with the
+cached weights. It creates a temporary calibration, checks both continuous
+and quantized playback and logs first, last and maximum errors. See the
+[S02 record](plans/zfsq_implementation_plan.md#s02-validate-vibevoice-and-the-reference-zfsq)
+for tolerances and results.
+
+```bash
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 HF_HUB_OFFLINE=1 \
+    python -m pytest -m integration scripts/tests/test_vibevoice.py -v \
+    -o junit_logging=all -rP --junitxml=runs/s02/streaming.xml
+```
 
 ## Use a run record
 

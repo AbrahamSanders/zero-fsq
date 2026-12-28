@@ -17,7 +17,7 @@ directory. Python's `-IS` flags isolate the check from the editable install,
 checkout and environment packages.
 
 ```bash
-root="$PWD/runs/s01"
+root="$PWD/runs/s02"
 mkdir -p "$root"
 work=$(mktemp -d "$root/wheel-XXXXXXXX")
 python -m pip wheel --no-deps -w "$work" .

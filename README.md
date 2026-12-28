@@ -4,9 +4,9 @@ Zero-FSQ (ZFSQ) is a training-free scalar quantizer for audio language models.
 It maps each channel of an audio codec’s continuous output to a discrete index
 using a calibrated scale and a softsign transform. The quantizer needs no learned codebook.
 
-**Status** — The PyTorch package, pinned experiment stack and run records are available.
-The public `ZeroFSQ` class supports encoding and decoding with supplied scales.
-Codec calibration and streaming validation are planned for S02.
+**Status** — The PyTorch package supports pink-noise calibration, encoding and
+decoding. The [VibeVoice workflow](docs/experiments.md#calibrate-and-check-vibevoice)
+includes the pinned codec, reusable scales and streaming checks.
 
 The [specification](docs/specs/zfsq_training_free_sq_spec.md) describes the method
 and planned experiments. The [implementation plan](docs/plans/zfsq_implementation_plan.md)
@@ -45,9 +45,12 @@ indices = quantizer.encode(frame)  # [[12, 20, 24, 24]]
 restored = quantizer.decode(indices)  # [[0.0, 1.0, 3.0, 3.0]]
 ```
 
-This example uses unit scales. For codec latents, copy the calibrated per-channel
-scales into `quantizer.scales` before encoding. The scales travel with the PyTorch
-state dict.
+This example uses unit scales. For codec latents, call
+`quantizer.calibrate_from_pink_noise(model, seed=0)` once with an eval-mode
+codec and the matching channel count. The model must expose `device`, `dtype`
+and `encode(waveform, sample=False).latents`. The FP32 scales travel with the
+PyTorch state dict. For the experiments, use the saved VibeVoice calibration
+linked above.
 
 ## Development
 
