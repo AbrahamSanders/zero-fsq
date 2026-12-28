@@ -6,12 +6,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
-from torch.nn import functional as F
 
 from scripts.stack import CODEC
 
 if TYPE_CHECKING:
-    from transformers import VibeVoiceAcousticTokenizerModel
+    from transformers import VibeVoiceAcousticTokenizerFeatureExtractor, VibeVoiceAcousticTokenizerModel
     from transformers.models.vibevoice_acoustic_tokenizer.modeling_vibevoice_acoustic_tokenizer import (
         VibeVoiceAcousticTokenizerConv1dPaddingCache,
     )
@@ -25,14 +24,14 @@ CHANNELS = 64
 def load_codec(
     *, device: str | torch.device = "cpu", dtype: torch.dtype = torch.float32, local_files_only: bool = False
 ) -> VibeVoice:
-    """Load the pinned tokenizer in evaluation mode with all weights frozen."""
-    from transformers import VibeVoiceAcousticTokenizerModel
+    """Load the frozen tokenizer and feature extractor from the same pinned revision."""
+    from transformers import AutoFeatureExtractor, VibeVoiceAcousticTokenizerModel
 
-    model = VibeVoiceAcousticTokenizerModel.from_pretrained(
-        CODEC.repo_id, revision=CODEC.revision, dtype=dtype, local_files_only=local_files_only, token=False
-    )
+    options = dict(revision=CODEC.revision, local_files_only=local_files_only, token=False)
+    feature_extractor = AutoFeatureExtractor.from_pretrained(CODEC.repo_id, **options)
+    model = VibeVoiceAcousticTokenizerModel.from_pretrained(CODEC.repo_id, dtype=dtype, **options)
     model.to(device)
-    return VibeVoice(model)
+    return VibeVoice(model, feature_extractor)
 
 
 @dataclass
@@ -57,60 +56,52 @@ class EncodedAudio:
 
 
 class VibeVoice(torch.nn.Module):
-    """Expose one deterministic encoder for calibration and all recording types."""
+    """Normalize each recording or live chunk independently before deterministic encoding."""
 
-    def __init__(self, model: VibeVoiceAcousticTokenizerModel):
+    def __init__(
+        self, model: VibeVoiceAcousticTokenizerModel, feature_extractor: VibeVoiceAcousticTokenizerFeatureExtractor
+    ):
         """Freeze the tokenizer independently of the quantizer and language model."""
         super().__init__()
         self.model = model
+        self.feature_extractor = feature_extractor
         self.eval().requires_grad_(False)
-
-    @property
-    def device(self) -> torch.device:
-        """Device for input waveforms and the calibration probe."""
-        return self.model.device
-
-    @property
-    def dtype(self) -> torch.dtype:
-        """Codec precision, independent of the FP32 quantizer."""
-        return self.model.dtype
 
     @torch.no_grad()
     def encode(
         self,
         audio: torch.Tensor,
         *,
-        sample: bool = False,
         sample_rate: int = SAMPLE_RATE,
         stream: CodecStream | None = None,
         final: bool = False,
     ) -> EncodedAudio:
-        """Encode [B, 1, samples] mono audio, padding only whole clips or the final chunk.
+        """Encode [B, 1, samples] mono audio with the codec's standard feature extractor.
 
-        Non-final streaming chunks must contain whole hops. All batch items share a length.
+        Each call normalizes each waveform separately. Non-final streaming chunks
+        must contain whole hops to keep padding out of the middle of the stream.
         """
-        if sample:
-            raise ValueError("VibeVoice encoding requires sample=False")
         if sample_rate != SAMPLE_RATE or audio.ndim != 3 or audio.shape[1] != 1 or not audio.is_floating_point():
             raise ValueError("Expected 24 kHz floating-point mono audio shaped [B, 1, samples]")
         valid_samples = audio.shape[-1]
         if not audio.shape[0] or not valid_samples:
             raise ValueError("Expected a nonempty audio batch")
-        padding = -valid_samples % HOP
         if stream is not None:
             if stream.encoder_finished:
                 raise ValueError("Start a new stream after the final encoder chunk")
-            if padding and not final:
+            if valid_samples % HOP and not final:
                 raise ValueError("Non-final chunks must contain whole hops")
-        if padding:
-            audio = F.pad(audio, (0, padding))
+
+        # The extractor takes a list of mono waveforms and right-pads after normalization.
+        examples = audio[:, 0].float().cpu().numpy()
+        inputs = self.feature_extractor(list(examples), sampling_rate=sample_rate, pad_to_multiple_of=HOP)
+        waveform = inputs.input_values.to(device=self.model.device, dtype=self.model.dtype)
 
         # The pinned encoder already returns time before channels, even for T == 64.
-        waveform = audio.to(device=self.device, dtype=self.dtype)
         output = self.model.encode(
             waveform, sample=False, use_cache=stream is not None, padding_cache=stream.encoder_cache if stream else None
         )
-        expected = (waveform.shape[0], waveform.shape[-1] // HOP, CHANNELS)
+        expected = (audio.shape[0], (valid_samples + HOP - 1) // HOP, CHANNELS)
         if output.latents.shape != expected:
             raise ValueError(f"Expected latent shape {expected}, got {output.latents.shape}")
         if stream is not None:
@@ -126,7 +117,7 @@ class VibeVoice(torch.nn.Module):
         if latents.ndim != 3 or latents.shape[-1] != CHANNELS or not latents.numel() or not latents.is_floating_point():
             raise ValueError("Expected floating-point latents shaped [B, T, 64] with B, T > 0")
         # VibeVoice takes the same layout it emits. Dequantized frames can arrive in FP32.
-        frames = latents.to(device=self.device, dtype=self.dtype)
+        frames = latents.to(device=self.model.device, dtype=self.model.dtype)
         output = self.model.decode(
             frames, use_cache=stream is not None, padding_cache=stream.decoder_cache if stream else None
         )

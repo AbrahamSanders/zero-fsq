@@ -56,6 +56,16 @@ def load_run(output_dir: Path, inputs: RunInputs) -> dict[str, Any]:
     return record
 
 
+def check_run_directory(output_dir: Path, inputs: RunInputs) -> Path:
+    """Validate the destination before writing a run record or any related artifacts."""
+    output_dir = output_dir.resolve()
+    if not output_dir.is_relative_to(RUNS_DIR):
+        raise ValueError(f"Choose an output directory under {RUNS_DIR}")
+    if (output_dir / "run.json").exists():
+        load_run(output_dir, inputs)
+    return output_dir
+
+
 def save_run(
     output_dir: Path,
     inputs: RunInputs,
@@ -69,12 +79,8 @@ def save_run(
     Use one writer per directory. Pass a checkpoint reference and cursor as state. Trainer runs can pass
     TrainerState.log_history directly and leave optimizer and RNG data in the checkpoint.
     """
-    output_dir = output_dir.resolve()
-    if not output_dir.is_relative_to(RUNS_DIR):
-        raise ValueError(f"Choose an output directory under {RUNS_DIR}")
+    output_dir = check_run_directory(output_dir, inputs)
     path = output_dir / "run.json"
-    if path.exists():
-        load_run(output_dir, inputs)
 
     # Serialize before touching the previous checkpoint record.
     record = {

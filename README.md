@@ -45,12 +45,28 @@ indices = quantizer.encode(frame)  # [[12, 20, 24, 24]]
 restored = quantizer.decode(indices)  # [[0.0, 1.0, 3.0, 3.0]]
 ```
 
-This example uses unit scales. For codec latents, call
-`quantizer.calibrate_from_pink_noise(model, seed=0)` once with an eval-mode
-codec and the matching channel count. The model must expose `device`, `dtype`
-and `encode(waveform, sample=False).latents`. The FP32 scales travel with the
-PyTorch state dict. For the experiments, use the saved VibeVoice calibration
-linked above.
+This example uses unit scales. To calibrate a 64-channel quantizer, supply an
+eval-mode codec with `device`, `dtype` and `encode(waveform, sample=False).latents`.
+
+```python
+quantizer = ZeroFSQ()
+quantizer.calibrate_from_pink_noise(model, seed=0)
+quantizer.save_pretrained("runs/checkpoint")
+```
+
+The local directory can also contain a language model checkpoint.
+`quantizer_config.json` stores the constructor settings exposed by
+`quantizer.config`, and `quantizer.pt` stores the FP32 scales in a PyTorch
+state dict. Loading needs only those two files and the core package.
+
+```python
+from zero_fsq import ZeroFSQ
+
+quantizer = ZeroFSQ.from_pretrained("runs/checkpoint")
+```
+
+See the [experiment guide](docs/experiments.md#calibrate-and-check-vibevoice)
+for the shared VibeVoice calibration and streaming example.
 
 ## Development
 
@@ -62,7 +78,8 @@ python -m ruff format --check .
 python -m pytest
 ```
 
-The `dev` extra installs pytest and Ruff. Default tests run offline on CPU.
+The `dev` extra installs pytest, Ruff and NumPy for the codec adapter tests.
+Default tests run offline on CPU.
 CI runs the same checks on Python 3.11 and 3.14.
 
 [MIT license](LICENSE).

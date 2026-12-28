@@ -1,14 +1,16 @@
-"""Create or reuse the single FP32 VibeVoice calibration for M1 and the reconstruction sweep."""
+"""Calibrate ZeroFSQ once on the pinned VibeVoice encoder and save a portable quantizer."""
 
 import argparse
 import hashlib
 import platform
+from dataclasses import asdict
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import torch
 
 from scripts.codec import CHANNELS, HOP, SAMPLE_RATE, load_codec
-from scripts.records import RunInputs, fingerprint, load_run, save_run
+from scripts.records import RunInputs, check_run_directory, fingerprint, save_run
 from scripts.stack import CODEC, experiment_versions
 from zero_fsq import ZeroFSQ
 
@@ -30,9 +32,7 @@ def _inputs(quantizer: ZeroFSQ, seed: int) -> RunInputs:
             "percentile": 0.999,
             "interpolation": "linear",
             "scale_floor": 1e-5,
-            "num_channels": quantizer.num_channels,
-            "num_levels": quantizer.num_levels,
-            "alpha": quantizer.alpha,
+            **asdict(quantizer.config),
         },
         seeds={"probe": seed},
         data={},
@@ -42,35 +42,16 @@ def _inputs(quantizer: ZeroFSQ, seed: int) -> RunInputs:
     )
 
 
-def load_calibration(output_dir: Path, *, seed: int = 0) -> ZeroFSQ:
-    """Restore the FP32 grid without loading the codec or regenerating the probe."""
+def calibrate(output_dir: Path, *, seed: int = 0) -> ZeroFSQ:
+    """Fit the scales on CPU in a single pass and record provenance under runs/."""
     quantizer = ZeroFSQ(num_channels=CHANNELS)
     inputs = _inputs(quantizer, seed)
-    record = load_run(output_dir, inputs)
-    state = record["state"]
-    if not isinstance(state, dict) or not {"fingerprint", "probe_sha256", "scales"} <= state.keys():
-        raise ValueError("Incomplete calibration state")
-    if state["fingerprint"] != fingerprint([inputs.cache_key, state["probe_sha256"], state["scales"]]):
-        raise ValueError("Damaged calibration fingerprint")
-    scales = torch.tensor(state["scales"], dtype=torch.float32)
-    if scales.shape != (CHANNELS,) or not torch.isfinite(scales).all() or (scales < 1e-5).any():
-        raise ValueError("Invalid calibration scales")
-    quantizer.scales.copy_(scales)
-    return quantizer
-
-
-def calibrate(output_dir: Path, *, seed: int = 0, local_files_only: bool = False) -> ZeroFSQ:
-    """Run the frozen encoder once on CPU, or verify and reuse an existing calibration."""
-    if (output_dir / "run.json").exists():
-        return load_calibration(output_dir, seed=seed)
-
-    # Keep one canonical realization, including the bytes sent to the encoder.
-    quantizer = ZeroFSQ(num_channels=CHANNELS)
-    inputs = _inputs(quantizer, seed)
+    output_dir = check_run_directory(output_dir, inputs)
     config = inputs.config
-    model = load_codec(local_files_only=local_files_only)
+    # The probe already has the prescribed amplitude and an integral number of hops.
+    codec = load_codec()
     probe = quantizer.calibrate_from_pink_noise(
-        model,
+        codec.model,
         sr=SAMPLE_RATE,
         duration_sec=config["samples"] / SAMPLE_RATE,
         percentile=config["percentile"],
@@ -78,19 +59,24 @@ def calibrate(output_dir: Path, *, seed: int = 0, local_files_only: bool = False
         seed=seed,
     )
     probe_sha256 = hashlib.sha256(probe.numpy()).hexdigest()
-    scales = quantizer.scales.tolist()
+
+    # Stage both files before replacing any previous artifacts for this run.
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output_dir) as staging:
+        paths = quantizer.save_pretrained(staging)
+        artifacts = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+        for path in paths:
+            path.replace(output_dir / path.name)
+
     state = {
         "probe_sha256": probe_sha256,
-        "scales": scales,
-        "fingerprint": fingerprint([inputs.cache_key, probe_sha256, scales]),
+        "artifacts": artifacts,
+        "fingerprint": fingerprint([inputs.cache_key, probe_sha256, artifacts]),
     }
     hardware = {"device": "cpu", "architecture": platform.machine(), "threads": torch.get_num_threads()}
 
-    # JSON preserves every FP32 value exactly. Check the saved representation before use.
     save_run(output_dir, inputs, hardware=hardware, state=state, history=[])
-    restored = load_calibration(output_dir, seed=seed)
-    torch.testing.assert_close(restored.scales, quantizer.scales, atol=0, rtol=0)
-    return restored
+    return quantizer
 
 
 def main() -> None:
@@ -98,10 +84,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--offline", action="store_true", help="Require the pinned codec in the Hub cache")
     args = parser.parse_args()
-    calibrate(args.output_dir, seed=args.seed, local_files_only=args.offline)
-    print(args.output_dir / "run.json")
+    calibrate(args.output_dir, seed=args.seed)
+    print(args.output_dir)
 
 
 if __name__ == "__main__":

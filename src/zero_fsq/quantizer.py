@@ -1,8 +1,21 @@
 """PyTorch implementation of the per-channel softsign grid in specification §2."""
 
+import json
 import math
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Self
 
 import torch
+
+
+@dataclass(frozen=True)
+class ZeroFSQConfig:
+    """Constructor settings saved alongside the quantizer's PyTorch state dict."""
+
+    num_channels: int
+    num_levels: int
+    alpha: float
 
 
 def _pink_noise(sr: int, duration_sec: float, target_rms: float, seed: int, device: torch.device) -> torch.Tensor:
@@ -42,12 +55,52 @@ class ZeroFSQ(torch.nn.Module):
     def __init__(self, num_channels: int = 64, num_levels: int = 25, alpha: float = 0.75):
         """Set the channel count, grid size and compressed endpoint in (0, 1)."""
         super().__init__()
+        if type(num_channels) is not int or type(num_levels) is not int:
+            raise ValueError("Expected integer channel and level counts")
         if num_channels < 1 or num_levels < 2 or not 0 < alpha < 1:
             raise ValueError("Expected positive channels, at least two levels and 0 < alpha < 1")
         self.num_channels = num_channels
         self.num_levels = num_levels
         self.alpha = alpha
         self.register_buffer("scales", torch.ones(num_channels, dtype=torch.float32))
+
+    @property
+    def config(self) -> ZeroFSQConfig:
+        """Return the settings needed to reconstruct this grid."""
+        return ZeroFSQConfig(self.num_channels, self.num_levels, self.alpha)
+
+    def save_pretrained(self, directory: str | Path) -> tuple[Path, Path]:
+        """Save the grid settings and FP32 state dict, returning both local paths."""
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        config_path = directory / "quantizer_config.json"
+        weights_path = directory / "quantizer.pt"
+        settings = asdict(self.config)
+        payload = json.dumps(settings, indent=2, allow_nan=False)
+        state = self.state_dict()
+        state["scales"] = state["scales"].cpu().float()
+        config_path.write_text(payload + "\n", encoding="utf-8")
+        torch.save(state, weights_path)
+        return config_path, weights_path
+
+    @classmethod
+    def from_pretrained(cls, directory: str | Path) -> Self:
+        """Load a local quantizer on CPU using only its two files and PyTorch."""
+        directory = Path(directory)
+        payload = (directory / "quantizer_config.json").read_text(encoding="utf-8")
+        settings = json.loads(payload)
+        # Require every setting so a partial config cannot silently select a default grid.
+        try:
+            config = ZeroFSQConfig(**settings)
+            quantizer = cls(**asdict(config))
+        except TypeError as exc:
+            raise ValueError("Invalid quantizer configuration") from exc
+
+        state = torch.load(directory / "quantizer.pt", map_location="cpu", weights_only=True)
+        quantizer.load_state_dict(state)
+        if not torch.isfinite(quantizer.scales).all() or (quantizer.scales <= 0).any():
+            raise ValueError("Expected finite, positive quantizer scales")
+        return quantizer
 
     @torch.no_grad()
     def calibrate_from_pink_noise(

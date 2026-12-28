@@ -6,8 +6,8 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from scripts.calibrate import calibrate, load_calibration
-from scripts.codec import CHANNELS, HOP, CodecStream, VibeVoice, load_codec
+from scripts.calibrate import calibrate
+from scripts.codec import CHANNELS, HOP, SAMPLE_RATE, CodecStream, VibeVoice, load_codec
 from scripts.records import recording_id
 from zero_fsq import ZeroFSQ
 
@@ -62,30 +62,58 @@ def _check_projection(quantizer: ZeroFSQ, indices: torch.Tensor) -> None:
     assert relative_rms < 0.01
 
 
+def test_complete_recordings() -> None:
+    """Match ordinary batched encoding to the pinned extractor and raw model."""
+    codec = load_codec(local_files_only=True)
+    audio = torch.randn(2, 1, 5000, generator=torch.Generator().manual_seed(21))
+    audio[0] *= 0.02
+    audio[1] *= 0.2
+    encoded = codec.encode(audio)
+    assert encoded.valid_samples == 5000
+    examples = [item[0].numpy() for item in audio]
+    inputs = codec.feature_extractor(examples, sampling_rate=SAMPLE_RATE)
+    assert inputs.input_values.shape == (2, 1, 2 * HOP)
+    assert not inputs.input_values[..., 5000:].any()
+    rms = inputs.input_values[..., :5000].square().mean(dim=-1).sqrt()
+    torch.testing.assert_close(rms, torch.full_like(rms, 10 ** (-25 / 20)), atol=1e-5, rtol=1e-5)
+    reference = codec.model.encode(inputs.input_values, sample=False).latents
+    _check_frames("whole recordings", encoded.latents, reference)
+
+
 def test_vibevoice_streaming(run_dir: Path) -> None:
-    """Compare a 64-frame recording with irregular cached chunks and single-frame playback."""
-    quantizer = calibrate(run_dir, local_files_only=True)
-    reloaded = load_calibration(run_dir)
+    """Compare live encoding with a matched uncached pass and check single-frame playback."""
+    quantizer = calibrate(run_dir)
+    reloaded = ZeroFSQ.from_pretrained(run_dir)
+    torch.testing.assert_close(reloaded.scales, quantizer.scales, atol=0, rtol=0)
     codec = load_codec(local_files_only=True)
     assert not codec.model.training and not any(p.requires_grad for p in codec.parameters())
 
-    # Leave the final hop incomplete. Compare the untrimmed waveform including the pad.
+    # Simulate a change in microphone level at each boundary and leave a partial final hop.
     generator = torch.Generator().manual_seed(42)
-    audio = torch.randn(1, 1, 64 * HOP - 123, generator=generator) * 0.08
-    whole = codec.encode(audio)
-    assert whole.valid_samples == audio.shape[-1]
-    assert whole.latents.shape == (1, 64, CHANNELS)
+    audio = torch.randn(1, 1, 64 * HOP - 123, generator=generator)
+    slices = audio.split([19 * HOP, 44 * HOP, HOP - 123], dim=-1)
+    chunks = [chunk * gain for chunk, gain in zip(slices, [0.02, 0.20, 0.06], strict=True)]
     stream = CodecStream(recording_id("fixture", "mix"))
-    chunks = audio.split([19 * HOP, 44 * HOP, HOP - 123], dim=-1)
     parts = [codec.encode(chunk, stream=stream, final=i == 2) for i, chunk in enumerate(chunks)]
-    assert sum(part.valid_samples for part in parts) == whole.valid_samples
+    assert sum(part.valid_samples for part in parts) == audio.shape[-1]
     streamed = torch.cat([part.latents for part in parts], dim=1)
-    _check_frames("encoder", streamed, whole.latents)
+
+    # Isolate the cache by giving the uncached encoder identical per-chunk gains and padding.
+    # Calling codec.encode on the concatenation would normalize the waveform a second time.
+    normalized = []
+    for chunk in chunks:
+        inputs = codec.feature_extractor(chunk[0, 0].numpy(), sampling_rate=SAMPLE_RATE)
+        normalized.append(inputs.input_values)
+    joined = torch.cat(normalized, dim=-1)
+    assert joined.shape == (1, 1, 64 * HOP)
+    reference = codec.model.encode(joined, sample=False, use_cache=False).latents
+    assert reference.shape == (1, 64, CHANNELS)
+    _check_frames("encoder", streamed, reference)
 
     # Use separate recordings for the continuous and quantized reconstructions.
     continuous = CodecStream(recording_id("fixture", "continuous"))
-    _check_playback(codec, continuous, whole.latents, "continuous decoder")
-    codes = quantizer.encode(whole.latents)
+    _check_playback(codec, continuous, reference, "continuous decoder")
+    codes = quantizer.encode(reference)
     streamed_codes = reloaded.encode(streamed)
     assert torch.equal(streamed_codes, codes)
     frames = quantizer.decode(codes)

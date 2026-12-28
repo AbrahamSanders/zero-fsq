@@ -4,7 +4,7 @@
 
 | Last updated | Implementation | Main experiments | Optional work | Active stage | Next |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-27 | 2/16 complete | 0/8 complete | 0/3 complete | None | S03, S04 |
+| 2026-12-28 | 2/16 complete | 0/8 complete | 0/3 complete | None | S03, S04 |
 
 **Inputs to confirm for main runs** — Same-speaker pairing status, a separately authorized voice pool for generation, and the EmpireAI Beta account and allocation. Fixture development can proceed. Local has tested the public 0.6B Base checkpoint and its tokenizer.
 
@@ -138,7 +138,7 @@ Use EmpireAI’s [hardware overview](https://empireai.freshdesk.com/support/solu
 
 **Implementation notes** — 2026-12-26. Started from `810342c` with the planning spec hash confirmed. The wheel exports `ZeroFSQ` with unit or supplied scales. The [pins and loader](../../scripts/stack.py) and [run records](../../scripts/records.py) live outside the wheel. See the [experiment guide](../experiments.md) and [package testing guide](../package_testing.md) for reproducible commands. S02 adds codec calibration and streaming checks. S04 can start independently on fixtures.
 
-2026-12-27. Moved the original S01 evidence to `runs/s01/`, preserving the key of `verified/run.json` (prefix `3e979250c68e`) and the wheel checksum in `wheel-z9lyEthI/`. The [stack integration tests](../../scripts/tests/test_stack.py) now run directly through pytest. The original JSON record is historical. Subsequent checks can save a pytest report with `--junitxml=runs/s01/stack.xml`.
+2026-12-27. Moved the original S01 evidence to `runs/s01/`, preserving the key of `verified/run.json` (prefix `3e979250c68e`) and the wheel checksum in `wheel-z9lyEthI/`. The [stack integration tests](../../scripts/tests/test_stack.py) now run directly through pytest. The original JSON record is historical.
 
 **Test results** — Local Python 3.12.13, AMD EPYC 9335, four CPU threads, zero GPUs. Both Ruff checks and `python -m pip check` passed. `python -m pytest` passed 13 tests and `python -m pytest -m integration` passed two. The 0.6B Base round trip passed online and offline with 151,669 fast tokenizer entries, eight unchanged prompt IDs and zero maximum absolute FP32 logit error. VibeVoice, Cohere ASR v2 and Nemotron 3 Diarization resolved through their auto classes on `meta`. Their real weights and the larger Qwen checkpoints were outside this check. CI's other Python versions were not run locally.
 
@@ -154,7 +154,7 @@ Use EmpireAI’s [hardware overview](https://empireai.freshdesk.com/support/solu
 
 **Requires** S01  ·  **Spec** §2  ·  [VibeVoice streaming](https://huggingface.co/docs/transformers/en/model_doc/vibevoice_acoustic_tokenizer#streaming)
 
-1. **Codec.** Build the shared adapter and frame fixtures. Run `microsoft/VibeVoice-AcousticTokenizer` in eval mode with `sample=False`. Use 24 kHz mono, a 3,200-sample hop and a frame rate of 7.5 Hz. Save valid length before final padding. Map the native layout explicitly to `[B,T,64]`, including 64-frame clips.
+1. **Codec.** Build the shared adapter and frame fixtures. Run `microsoft/VibeVoice-AcousticTokenizer` in eval mode with `sample=False`. Use 24 kHz mono, a 3,200-sample hop and a frame rate of 7.5 Hz. Save valid length before the pinned feature extractor normalizes and pads each recording or live chunk. Map the native layout explicitly to `[B,T,64]`, including 64-frame clips.
 2. **Calibration.** Use §2’s `ZeroFSQ` directly in `src/zero_fsq/`. Pass the codec to calibration from `scripts/`. Keep layout conversion and persistence separate from the math. Encode one seeded 30 s pink probe (720,000 samples, 225 frames, 80 Hz floor, SD 0.08). Per channel, take the linearly interpolated 0.999 quantile of absolute values, floored at 1e−5. Save FP32 scales, probe seed and fingerprint, codec revision, dtype, L=25 and α=0.75. Reuse this calibration across shards, ranks, losses and exports.
 3. **Streaming.** With `use_cache=True`, maintain separate encoder and decoder `padding_cache` objects across chunks. Reset between independent recordings. Quantize and build the grid in FP32. Optionally store the reconstruction grid as a derived buffer.
 
@@ -162,26 +162,30 @@ Use EmpireAI’s [hardware overview](https://empireai.freshdesk.com/support/solu
 
 - Round-trip every grid point. Check monotonicity, symmetry, saturation and finiteness. Inputs 0, s, 3s, 4s must yield indices 12, 20, 24, 24 and reconstructions 0, s, 3s, 3s.
 - Set tolerances in advance and log errors. Suggested FP32 starting tolerances are 1e−5 absolute and relative. Calibrate BF16 separately against unfused references and record tolerances before export tests.
-- Compare whole-clip results with chunked encoding and framewise decoding. Check the first and last frames, length, cache reset and scale reload. Never trim individual chunks to hide drift.
+- Compare cached encoding against one uncached pass over the concatenated, independently normalized chunks. Compare framewise decoding against one whole-sequence call. Check the first and last frames, length, cache reset and scale reload. Never trim individual chunks to hide drift.
 - Install the wheel in a clean PyTorch environment without experimental dependencies or Transformers. Test `from zero_fsq import ZeroFSQ` and encode/decode. Confirm the wheel contains no experimental modules.
 
-**Implementation notes** — 2026-12-27. Started from `06daab4` with the specification hash confirmed. The [quantizer](../../src/zero_fsq/quantizer.py) calibrates from one seeded probe. The [adapter](../../scripts/codec.py) checks the pinned codec's native channels-last layout and uses independent caches per recording. The [calibration script](../../scripts/calibrate.py) saves and verifies the reusable record. See the [experiment guide](../experiments.md#calibrate-and-check-vibevoice) for commands and a streaming example.
+**Implementation notes** — 2026-12-27. Started from `06daab4` with the specification hash confirmed. The first calibration in `runs/s02/calibration/run.json` (fingerprint prefix `74a6b9ddf167`) and its repeat in `runs/s02/recheck/` are historical.
 
-Ran `python -m scripts.calibrate runs/s02/calibration --offline` with the default seed 0. The 720,000-sample probe produced 225 frames. Use `runs/s02/calibration/run.json` for M1 and S03. Its calibration fingerprint starts with `74a6b9ddf167` and the probe SHA-256 starts with `1d0f56035c53`. A second run in `runs/s02/recheck/` reproduced both hashes and all 64 FP32 scales exactly.
+2026-12-28. Reviewed `653c6a5`. Ran `python -m scripts.calibrate runs/s02/review --seed 0` on the cached snapshot. The [calibration script](../../scripts/calibrate.py) passes the 720,000-sample probe directly to the raw encoder to preserve SD 0.08. Its 225 frames yielded exactly the original 64 FP32 scales and probe SHA-256 prefix `1d0f56035c53`. Use `ZeroFSQ.from_pretrained("runs/s02/review")` for M1 and S03. The [quantizer](../../src/zero_fsq/quantizer.py) reads `quantizer_config.json` and `quantizer.pt`. The record contains provenance, relative file paths, checksums and calibration fingerprint prefix `033ff070f456`. See the [experiment guide](../experiments.md#calibrate-and-check-vibevoice) for commands.
 
-**Test results** — Local Python 3.12.13, PyTorch 2.16.0, Transformers 5.27.1, AMD EPYC 9335, four CPU threads, zero GPUs. Both Ruff checks, `python -m pip check`, `python -m pytest` (25 passed) and `python -m pytest -m integration -v -o junit_logging=all -rP --junitxml=runs/s02/integration.xml` (six passed offline) passed. The [isolated wheel check](../package_testing.md#inspect-the-core-wheel-in-isolation) in `runs/s02/wheel-6YzCOmdw/` found only the core package and metadata. Import, synthetic calibration and encode/decode passed with CPU PyTorch without NumPy or Transformers. GPU runs and the other CI Python versions were outside this check.
+**Test results** — Local Python 3.12.13, PyTorch 2.16.0, Transformers 5.27.1, AMD EPYC 9335, four CPU threads, zero GPUs. The original run passed 25 default and six integration tests. Its wheel and test evidence remain under `runs/s02/`.
 
-The [64-frame fixture](../../scripts/tests/test_vibevoice.py) encoded 204,677 valid samples in chunks of 19, 44 and one frame, appending 123 zeros at the end. All 4,096 indices matched. Both decoders returned all 204,800 samples. Encoder and decoder cache resets had zero error. See `runs/s02/streaming.xml` for boundary errors.
+2026-12-28. Both Ruff checks and `python -m pip check` passed. `python -m pytest` passed 32 tests. `python -m pytest -m integration -v -rP` passed seven offline, with standard output saved in `runs/s02/review/integration.log`. The [isolated wheel](../package_testing.md#inspect-the-core-wheel-in-isolation) in `runs/s02/wheel-AroohLyQ/` loaded the real quantizer and round-tripped all 1,600 grid values without NumPy, Transformers or experiment code. The complete-recording batch matched the feature extractor and raw model exactly. GPU execution and the other CI Python versions were outside this check.
 
-| Comparison | Maximum absolute error | Acceptance |
-| --- | --- | --- |
-| FP32 encoder | 9.54×10⁻⁶ | Absolute and relative tolerances 10⁻⁵ |
-| FP32 continuous playback | 1.62×10⁻⁵ | Absolute 2×10⁻⁵, relative 10⁻⁵. Relative RMS 3.97×10⁻⁶ < 10⁻⁵ |
-| FP32 M1 playback | 1.10×10⁻⁵ | Same playback limits. Relative RMS 4.91×10⁻⁶ < 10⁻⁵ |
-| FP32 summed vs direct projection | 6.68×10⁻⁶ | Absolute and relative tolerances 10⁻⁵ |
-| BF16 summed vs direct BF16 projection | 0.125 | Relative RMS 0.384% < 1% |
+The revised [64-frame fixture](../../scripts/tests/test_vibevoice.py) encoded 204,677 valid samples in chunks of 19, 44 and one frame with different microphone levels. The [adapter](../../scripts/codec.py) normalized each chunk independently and the extractor appended 123 zeros to the last. All 4,096 indices matched. Both decoders returned all 204,800 samples. Encoder and decoder cache resets had zero error. The table reports maximum absolute differences between implementations. S03 measures reconstruction quality against original audio.
 
-**Review settlements** — 2026-12-27. At the initial FP32 absolute and relative tolerances of 10⁻⁵, three M1 samples exceeded the limit (`runs/s02/initial.xml`). Repeating the same comparison in FP64, including RMS normalization in the diagnostic process, reduced the peak to 4.99×10⁻¹⁴ (`python - < runs/s02/check_roundoff.py`, `runs/s02/roundoff-final.txt`). This isolated numerical roundoff. Before retesting, raised only the waveform absolute tolerance and added the relative RMS limit above. No chunk trimming or model changes were needed. Use the FP32 projection limits and the separate 1% BF16 relative RMS limit for S12's projection checks. The seeded 64→128 affine fixture sets the tolerance in advance of real exports. Checked every grid point for L=3…64, square layouts, stale records and exact scale reload. No S02 findings remain open.
+| Computation | Reference | Maximum absolute error | Acceptance |
+| --- | --- | --- | --- |
+| FP32 cached encoder, three chunks | One uncached encoder pass over the same normalized chunks joined after feature extraction | 7.63×10⁻⁶ | Absolute and relative tolerances 10⁻⁵ |
+| FP32 framewise continuous playback | One decoder call on all 64 continuous frames | 1.37×10⁻⁵ | Absolute 2×10⁻⁵, relative 10⁻⁵. Relative RMS 4.78×10⁻⁶ < 10⁻⁵ |
+| FP32 framewise M1 playback | One decoder call on the same 64 dequantized frames | 1.00×10⁻⁵ | Same playback limits. Relative RMS 6.32×10⁻⁶ < 10⁻⁵ |
+| FP32 sum of 64 channel contributions | Direct FP32 affine projection of the dequantized frames | 4.77×10⁻⁶ | Absolute and relative tolerances 10⁻⁵ |
+| BF16 sum of 64 individually rounded contributions | Direct BF16 affine projection of the same frames | 0.125 | Relative RMS 0.389% < 1% |
+
+**Review settlements** — 2026-12-27. At the initial FP32 absolute and relative tolerances of 10⁻⁵, three M1 samples exceeded the limit. Repeating the same comparison in FP64, including RMS normalization in the diagnostic process, reduced the peak to 4.99×10⁻¹⁴ (original revision `653c6a5`, `runs/s02/roundoff-final.txt`). This isolated numerical roundoff. Before retesting, raised only the waveform absolute tolerance and added the relative RMS limit above. No chunk trimming or model changes were needed. Use the FP32 projection limits and the separate 1% BF16 relative RMS limit for S12's projection checks. The seeded 64→128 affine fixture sets the tolerance in advance of real exports.
+
+2026-12-28. Calibration runs once per invocation and loading needs no seed or experiment environment. The pinned extractor handles ordinary audio and each live chunk. Only the cache test constructs a matched waveform for the uncached reference. The development extra includes NumPy for adapter tests, while the core still requires only PyTorch. The calibration command uses native Hub caching and the tests use ordinary pytest output. The S03 diagnostics and S07 jitter rationale below preserve the main M1 settings. No S02 findings remain open.
 
 ### S03 Build the reconstruction sweep
 
@@ -200,9 +204,22 @@ Start with a small sweep and plots. Preserve [si_sdri.py](../specs/si_sdri.py) a
 
 Use the same per-channel percentile for real scales. Flag pooled and same-domain results as in-sample where clips overlap. The proposed constant and range grids are diagnostic. Keep M1’s operating point fixed.
 
-**Acceptance.** Verify identity at 0 dB, the sign of known degradation and equal finite endpoints across transforms at each r. Match r=1 linear to the preliminary method and r=3 softsign to S02. Test even L, clipping, duplicate labels and shard resumption. Confirm the fixture sweep leaves the planning directory unchanged.
+**Supplementary checks agreed during S02 review.** Start at L=25, r=3. Use the standard feature extractor on each real clip. Pair the same clips across conditions and keep these results separate from the main sweep.
 
-Before R01, time a small shard and estimate total decoder work. Sharing pink softsign at r=3 leaves 24 conditions per level, or 1,488 reconstructions per clip and 44,640 audio hours for 30 h of input.
+| Calibration latents | Evaluation latents | Question |
+| --- | --- | --- |
+| S02 deterministic pink | Encoder means | How does the reference perform? Reuse the main result. |
+| S02 deterministic pink | Sampled | Do the same scales cover VAE sampling variability? |
+| Pink, pooled across seeded VAE draws | Sampled | Does including encoder noise in calibration help? |
+| Real clips, sampled | Sampled | How does a matched real-audio calibration compare? |
+
+For each clip and draw, cache the sampled latent once and use it for both the continuous reference and every quantized reconstruction. Record seeds, draw counts and calibration overlap. Report SI-SDR changes, the fraction of values outside ±3s, and index displacement from deterministic encoding with the same grid. These diagnostics can inform the optional S07 jitter experiment.
+
+Also compare the same pink realization at the prescribed SD 0.08, after the codec feature extractor's normalization and at several controlled amplitudes. Hold encoder sampling off for this comparison. Record effective probe RMS and scale changes by channel.
+
+**Acceptance.** Verify identity at 0 dB, the sign of known degradation and equal finite endpoints across transforms at each r. Match r=1 linear to the preliminary method and r=3 softsign to S02. Test even L, clipping, duplicate labels and shard resumption. Check that paired reconstructions share the same sampled input. Confirm the fixture sweep leaves the planning directory unchanged.
+
+Before R01, time a small shard and estimate total decoder work. Sharing pink softsign at r=3 leaves 24 main conditions per level, or 1,488 reconstructions per clip and 44,640 audio hours for 30 h of input. Budget the supplementary checks separately.
 
 **Record** — [Pending](#stage-record).
 
@@ -277,7 +294,7 @@ Share the offline example format, tokenizer manifest and collator across arms.
 
 1. **Supervision.** Apply `first_supervised_index` to **targets** before shifting once. State j−1 predicts the first label at j. Mask earlier targets from all losses, including any initial audio tail and its natural end marker. Keep real prefix positions visible to attention and exclude padding. From j onward, supervise every valid occurrence in both splits, including repeats across overlapping windows.
 2. **Teacher forcing.** Start in text mode and follow ground truth without sampling. Normalize over permitted text and task controls, including begin-audio. Exclude prompt-only controls, frame/end markers, padding, unused rows and early termination. In audio mode, compute binary CE over frame versus end. Only frame targets activate acoustic loss. End returns to text.
-3. **M1.** Reshape `[N_text,N_text+1600)` into 64 blocks of 25. Compute CE + 0.5 × normalized discrete CRPS per channel. Average over channels, then valid frames. Disable optional input jitter (±1 on about 10% of channels) for the main run.
+3. **M1.** Reshape `[N_text,N_text+1600)` into 64 blocks of 25. Compute CE + 0.5 × normalized discrete CRPS per channel. Average over channels, then valid frames. Disable optional input jitter (±1 on about 10% of channels) for the main run. A separate experiment could test whether perturbing input indices while keeping targets fixed improves robustness to both encoder sampling variance and accumulated autoregressive errors. Compare jitter with the index displacements measured in S03 before interpreting its effect.
 4. **CRPS.** Weight each of 24 intervals by its adjacent reconstruction gap divided by total span. For k=0…23, square the difference between cumulative probability through k and the indicator `target ≤ k`. Use FP32 for probabilities, cumulative sums and reductions.
 5. **Reduction.** Return differentiable sums and counts per loss. Report unweighted CE, CRPS and per-head totals separately. Normalize text, control and acoustic terms independently. Start both outer weights at 1.0 across arms. Absent components contribute finite zero.
 

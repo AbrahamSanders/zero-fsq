@@ -2,7 +2,8 @@
 
 Run these commands at the checkout root with Python 3.11 or newer. The
 [`experiments` extra](../scripts/requirements.txt) pins the shared stack.
-The [development extra](../scripts/requirements-dev.txt) supplies pytest and Ruff.
+The [development extra](../scripts/requirements-dev.txt) supplies pytest, Ruff
+and NumPy for the adapter tests.
 Use both on Local and EmpireAI Beta.
 
 ```bash
@@ -45,8 +46,7 @@ and tokenizer, reloads them locally and requires matching vocabulary,
 token IDs, decoded text and finite, identical FP32 logits. Allow 2.5 GB for
 the temporary export under `runs/`. Pytest removes it after the test.
 
-To save a test report, append `--junitxml=runs/s01/stack.xml` to the pytest
-command. Stack checks do not create experiment records. Run
+Stack checks do not create experiment records. Run
 `python -m pytest -m integration` to include Datasets, Trainer state
 persistence and the [VibeVoice checks](#calibrate-and-check-vibevoice).
 Cache both pinned models first. GPU and distributed checks are covered in
@@ -56,42 +56,53 @@ Cache both pinned models first. GPU and distributed checks are covered in
 
 Create the shared M1 calibration on CPU from the pinned
 [`microsoft/VibeVoice-AcousticTokenizer`](../scripts/stack.py). The first run
-downloads the weights into the native Hub cache. Add `--offline` when the
-snapshot is already available.
+downloads the weights and matching feature extractor into the native Hub cache.
+Set `HF_HUB_OFFLINE=1` to require cached files.
 
 ```bash
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 \
-    python -m scripts.calibrate runs/s02/calibration --seed 0
+    python -m scripts.calibrate runs/s02/review --seed 0
 ```
 
-The [calibration script](../scripts/calibrate.py) passes one 30 s probe to
-the frozen encoder with sampling disabled. The 720,000 samples yield
-225 frames. [Section 2](specs/zfsq_training_free_sq_spec.md#2-quantizer-implementation-specification)
-defines the filter, standard deviation and per-channel quantile.
-The [run record](#use-a-run-record) stores the seed, codec revision, FP32
-precision, grid settings, SHA-256 of the probe bytes and 64 FP32 scales.
-Use `state.fingerprint` to identify this exact calibration in downstream
-caches. Repeating the command validates and reuses the record. Use a new
-directory for a different seed or codec revision.
+Each invocation of the [calibration script](../scripts/calibrate.py) makes
+one fresh pass through the frozen encoder with `sample=False`. The 30 s probe
+goes directly to `codec.model` to preserve its standard deviation of 0.08.
+Its 720,000 samples already fill 225 complete hops.
+[Section 2](specs/zfsq_training_free_sq_spec.md#2-quantizer-implementation-specification)
+defines the filter and per-channel quantile. Use a new output directory if
+the seed, codec revision or other run inputs change.
 
-Load the same record on every shard or rank, including for ordinal loss and
-export. The loader checks the pinned stack and requires no codec weights.
+The output directory contains three files.
+
+| File | Contents |
+| --- | --- |
+| `quantizer_config.json` | Channel count, level count and softsign limit α |
+| `quantizer.pt` | PyTorch state dict with the 64 FP32 scales |
+| `run.json` | [Run record](#use-a-run-record) with the seed, probe SHA-256, codec revision, precision and software. `state.artifacts` maps relative filenames to SHA-256 checksums. |
+
+Use `state.fingerprint` to identify the calibration in downstream caches.
+Share the two quantizer files across shards, ranks, ordinal loss and export.
+The package loads them directly from a local directory, independently of the
+seed, record, codec and experiment dependencies.
 
 ```python
-from pathlib import Path
-from scripts.calibrate import load_calibration
+from zero_fsq import ZeroFSQ
 
-quantizer = load_calibration(Path("runs/s02/calibration"), seed=0)
+quantizer = ZeroFSQ.from_pretrained("runs/s02/review")
 ```
 
 The [codec adapter](../scripts/codec.py) accepts 24 kHz mono floating-point
 audio shaped `[B, 1, samples]`. Each hop of 3,200 samples produces one frame
 at 7.5 Hz. The native layout is `[B, frames, 64]` even for 64 frames.
-For a whole recording, call `codec.encode(audio)` without a stream.
-For chunks, allocate a fresh `CodecStream` for each recording and keep it
-across calls, including any intervening text. All chunks except the last
-must contain whole hops. This example uses the quantizer above and a
-synthetic clip with one complete hop and one partial hop.
+The pinned feature extractor normalizes each waveform in the call to a
+target RMS of −25 dBFS, limits peaks and right-pads to a whole hop. For a
+complete recording, call `codec.encode(audio)` without a stream.
+
+For live input, allocate a fresh `CodecStream` for each recording and keep
+it across calls, including any intervening text. Each chunk gets its own
+gain. All chunks except the last must contain whole hops to avoid inserting
+padding midstream. This example uses the quantizer above and a synthetic
+clip with one complete hop and one partial hop.
 
 ```python
 import torch
@@ -117,16 +128,17 @@ assert restored.shape == audio.shape
 The encoder and decoder keep separate caches. Remove final right padding
 once after concatenation. For generated frames, keep all decoded samples.
 
-Run the [offline comparison](../scripts/tests/test_vibevoice.py) with the
-cached weights. It creates a temporary calibration, checks both continuous
-and quantized playback and logs first, last and maximum errors. See the
-[S02 record](plans/zfsq_implementation_plan.md#s02-validate-vibevoice-and-the-reference-zfsq)
+The [offline comparison](../scripts/tests/test_vibevoice.py) isolates cache
+behavior by concatenating independently normalized chunks and passing that
+waveform directly to the underlying encoder once. Normalizing the original
+recording in one call would apply a different gain. The test also checks
+continuous and quantized playback and prints first, last and maximum errors.
+See the [S02 record](plans/zfsq_implementation_plan.md#s02-validate-vibevoice-and-the-reference-zfsq)
 for tolerances and results.
 
 ```bash
 CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 HF_HUB_OFFLINE=1 \
-    python -m pytest -m integration scripts/tests/test_vibevoice.py -v \
-    -o junit_logging=all -rP --junitxml=runs/s02/streaming.xml
+    python -m pytest -m integration scripts/tests/test_vibevoice.py -v -rP
 ```
 
 ## Use a run record

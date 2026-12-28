@@ -43,8 +43,18 @@ codes = q.encode(x)
 restored = q.decode(codes)
 assert codes.tolist() == [[12, 20, 24, 24]]
 assert restored.tolist() == [[0., 1., 3., 3.]]
+
+directory = pathlib.Path(sys.argv[1]).parent / "checkpoint"
+q.scales.copy_(torch.tensor([0.5, 1., 2., 3.]))
+q.save_pretrained(directory)
+loaded = ZeroFSQ.from_pretrained(directory)
+assert loaded.config == q.config
+assert torch.equal(loaded.scales, q.scales)
+assert torch.equal(loaded.encode(x), q.encode(x))
 PY
 ```
 
 Expect only `zero_fsq/` and distribution metadata in the wheel. PyTorch is
 the only unconditional dependency. The other requirements carry extra markers.
+The checkpoint round trip uses the two local quantizer files without a codec,
+seed or experiment record.
