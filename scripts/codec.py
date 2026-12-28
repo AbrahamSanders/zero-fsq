@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -56,7 +57,14 @@ class EncodedAudio:
 
 
 class VibeVoice(torch.nn.Module):
-    """Normalize each recording or live chunk independently before deterministic encoding."""
+    """Frozen VibeVoice acoustic codec for offline and streaming experiments.
+
+    Encode 24 kHz mono waveforms into continuous 64-channel latents at
+    7.5 frames per second and decode those latents back into waveforms.
+
+    The feature extractor handles waveform normalization and padding.
+    Pass a CodecStream to preserve convolution caches across calls.
+    """
 
     def __init__(
         self, model: VibeVoiceAcousticTokenizerModel, feature_extractor: VibeVoiceAcousticTokenizerFeatureExtractor
@@ -65,6 +73,12 @@ class VibeVoice(torch.nn.Module):
         super().__init__()
         self.model = model
         self.feature_extractor = feature_extractor
+        if feature_extractor.pad_to_multiple_of != HOP:
+            warnings.warn(
+                f"VibeVoice feature extractor pad_to_multiple_of={feature_extractor.pad_to_multiple_of} "
+                f"differs from the codec hop length of {HOP} samples",
+                stacklevel=2,
+            )
         self.eval().requires_grad_(False)
 
     @torch.no_grad()
@@ -94,7 +108,7 @@ class VibeVoice(torch.nn.Module):
 
         # The extractor takes a list of mono waveforms and right-pads after normalization.
         examples = audio[:, 0].float().cpu().numpy()
-        inputs = self.feature_extractor(list(examples), sampling_rate=sample_rate, pad_to_multiple_of=HOP)
+        inputs = self.feature_extractor(list(examples), sampling_rate=sample_rate)
         waveform = inputs.input_values.to(device=self.model.device, dtype=self.model.dtype)
 
         # The pinned encoder already returns time before channels, even for T == 64.

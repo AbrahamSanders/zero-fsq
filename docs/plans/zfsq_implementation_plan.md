@@ -156,7 +156,7 @@ Use EmpireAI’s [hardware overview](https://empireai.freshdesk.com/support/solu
 
 1. **Codec.** Build the shared adapter and frame fixtures. Run `microsoft/VibeVoice-AcousticTokenizer` in eval mode with `sample=False`. Use 24 kHz mono, a 3,200-sample hop and a frame rate of 7.5 Hz. Save valid length before the pinned feature extractor normalizes and pads each recording or live chunk. Map the native layout explicitly to `[B,T,64]`, including 64-frame clips.
 2. **Calibration.** Use §2’s `ZeroFSQ` directly in `src/zero_fsq/`. Pass the codec to calibration from `scripts/`. Keep layout conversion and persistence separate from the math. Encode one seeded 30 s pink probe (720,000 samples, 225 frames, 80 Hz floor, SD 0.08). Per channel, take the linearly interpolated 0.999 quantile of absolute values, floored at 1e−5. Save FP32 scales, probe seed and fingerprint, codec revision, dtype, L=25 and α=0.75. Reuse this calibration across shards, ranks, losses and exports.
-3. **Streaming.** With `use_cache=True`, maintain separate encoder and decoder `padding_cache` objects across chunks. Reset between independent recordings. Quantize and build the grid in FP32. Optionally store the reconstruction grid as a derived buffer.
+3. **Streaming.** With `use_cache=True`, maintain separate encoder and decoder `padding_cache` objects across chunks. Reset between independent recordings. Quantize in FP32 and compute reconstruction values in FP32 on demand.
 
 **Acceptance.**
 
@@ -173,6 +173,8 @@ Use EmpireAI’s [hardware overview](https://empireai.freshdesk.com/support/solu
 
 2026-12-28. Both Ruff checks and `python -m pip check` passed. `python -m pytest` passed 32 tests. `python -m pytest -m integration -v -rP` passed seven offline, with standard output saved in `runs/s02/review/integration.log`. The [isolated wheel](../package_testing.md#inspect-the-core-wheel-in-isolation) in `runs/s02/wheel-AroohLyQ/` loaded the real quantizer and round-tripped all 1,600 grid values without NumPy, Transformers or experiment code. The complete-recording batch matched the feature extractor and raw model exactly. GPU execution and the other CI Python versions were outside this check.
 
+2026-12-28. After removing the padding override, both Ruff checks passed on the same CPU setup. `python -m pytest` passed 34 tests and `python -m pytest -m integration -v -rP` passed seven offline. Complete recordings still matched exactly and the errors below were unchanged.
+
 The revised [64-frame fixture](../../scripts/tests/test_vibevoice.py) encoded 204,677 valid samples in chunks of 19, 44 and one frame with different microphone levels. The [adapter](../../scripts/codec.py) normalized each chunk independently and the extractor appended 123 zeros to the last. All 4,096 indices matched. Both decoders returned all 204,800 samples. Encoder and decoder cache resets had zero error. The table reports maximum absolute differences between implementations. S03 measures reconstruction quality against original audio.
 
 | Computation | Reference | Maximum absolute error | Acceptance |
@@ -187,15 +189,18 @@ The revised [64-frame fixture](../../scripts/tests/test_vibevoice.py) encoded 20
 
 2026-12-28. Calibration runs once per invocation and loading needs no seed or experiment environment. The pinned extractor handles ordinary audio and each live chunk. Only the cache test constructs a matched waveform for the uncached reference. The development extra includes NumPy for adapter tests, while the core still requires only PyTorch. The calibration command uses native Hub caching and the tests use ordinary pytest output. The S03 diagnostics and S07 jitter rationale below preserve the main M1 settings. No S02 findings remain open.
 
+2026-12-28. The [adapter](../../scripts/codec.py) uses the extractor's configured padding and warns at initialization if it differs from the 3,200-sample hop. The frame count still rounds up from the original sample count so a dropped final frame is detectable. [Unit tests](../../scripts/tests/test_codec.py) cover both cases. The [experiment guide](../experiments.md#calibrate-and-check-vibevoice) links to the executable checks.
+
 ### S03 Build the reconstruction sweep
 
 **Requires** S02  ·  **Spec** §§1–2 and §4 “Quantizer Validation”
 
-Start with a small sweep and plots. Preserve [si_sdri.py](../specs/si_sdri.py) and the four preliminary `sisdri_vs_L_*.png` plots in `docs/specs/`. For S03 and R01, require an explicit output directory under `runs/`. Write manifests, caches, intermediate scores, aggregates and figures there.
+Use the same sweep script for fixture tests, a small pilot and the [full R01 study](#r01-run-the-audioset-study). Preserve [si_sdri.py](../specs/si_sdri.py) and the four preliminary `sisdri_vs_L_*.png` plots in `docs/specs/`. Require an explicit output directory under `runs/` for manifests, caches, scores, aggregates and figures.
 
-1. **Sampling.** Use Datasets to sample the unbalanced training split of [agkphysics/AudioSet](https://huggingface.co/datasets/agkphysics/AudioSet) with a fixed seed. Freeze a versioned mapping from ontology IDs to disjoint speech, music and environmental sound categories. Reject ambiguous or unmapped clips, deduplicate video IDs and log exclusions. Fill each 10 h quota in sampled order by decoded duration. Trim only the last clip if needed.
+1. **Sampling.** Use Datasets to sample the unbalanced training split of [agkphysics/AudioSet](https://huggingface.co/datasets/agkphysics/AudioSet) with a fixed seed. Freeze a versioned mapping from ontology IDs to disjoint speech, music and environmental sound categories. Reject ambiguous or unmapped clips, deduplicate video IDs and log exclusions. Fill each domain's quota in sampled order by decoded duration, trimming only the last clip if needed. Use small quotas for the pilot and 10 h per domain for R01.
 2. **Scoring.** Adapt only the preliminary script’s zero-mean SI-SDR calculation in `scripts/`. Importing the script launches its sweep. Cache each clip’s valid samples or stable source, continuous latents and continuous reconstruction score. Measure both SI-SDR scores against **the same original waveform**. Report quantized minus continuous SI-SDR in dB. Align once, remove only known codec padding and log silent or invalid references.
-3. **Sweep.** Run both families for every integer L=3…64 in each domain. Deduplicate shared cells. Retain paired clip IDs for comparisons and resumable shards. Save per-clip deltas, calibration provenance, count, mean and population SD per cell. Highlight L=25 on each domain curve.
+3. **Sweep.** Support both families below for every integer L=3…64 in each domain. Compare conditions on the same clip IDs. Both families use S02 pink scales with softsign at r=3. Score that combination once per clip and level and reuse it in both sets of tables and plots.
+4. **Results and resume.** Save each completed SI-SDR difference and its calibration provenance in a table keyed by clip ID, level, condition and, when sampling, draw ID. On restart, verify the run inputs and skip keys already in the table. Derive each domain's count, mean and population SD per condition and level from the saved results. Highlight L=25 on each curve.
 
 | Family | Hold fixed | Vary |
 | --- | --- | --- |
@@ -217,9 +222,11 @@ For each clip and draw, cache the sampled latent once and use it for both the co
 
 Also compare the same pink realization at the prescribed SD 0.08, after the codec feature extractor's normalization and at several controlled amplitudes. Hold encoder sampling off for this comparison. Record effective probe RMS and scale changes by channel.
 
-**Acceptance.** Verify identity at 0 dB, the sign of known degradation and equal finite endpoints across transforms at each r. Match r=1 linear to the preliminary method and r=3 softsign to S02. Test even L, clipping, duplicate labels and shard resumption. Check that paired reconstructions share the same sampled input. Confirm the fixture sweep leaves the planning directory unchanged.
+**Acceptance.** S03 establishes correctness and estimates cost. R01 measures reconstruction quality across all 30 h and 62 levels. S03 has no minimum quality score.
 
-Before R01, time a small shard and estimate total decoder work. Sharing pink softsign at r=3 leaves 24 main conditions per level, or 1,488 reconstructions per clip and 44,640 audio hours for 30 h of input. Budget the supplementary checks separately.
+- **Offline unit tests.** Check SI-SDR scale invariance, a 0 dB difference for identical reconstructions and a negative difference for known degradation. Verify finite, matching endpoints across transforms at each r, clipping and even and odd L. Match r=1 linear to the preliminary method and r=3 softsign to S02. Check deterministic sampling, ambiguous and duplicate labels, all 24 unique main conditions per level, paired clip IDs, summary statistics and skipping completed results.
+- **Integration test.** Run the pinned VibeVoice codec on a few fixture clips and a subset of levels including L=25. Exercise both families and verify that paired sampled reconstructions share the same latent draw. Check the run record, manifest, caches, result rows, tables and plots. Interrupt and resume the sweep, then compare its rows and aggregates to an uninterrupted run. Confirm `docs/specs/` is unchanged.
+- **AudioSet pilot.** Run a small sample from each domain to check ingestion, label filtering and decoded durations. Measure elapsed time, peak memory and storage. Estimate R01 cost for 24 × 62 = 1,488 main reconstructions per clip, or 44,640 audio hours for 30 h of input. Budget the supplementary checks separately. Start with a single process and revisit sharding or parallel execution only if the pilot warrants it.
 
 **Record** — [Pending](#stage-record).
 
@@ -506,7 +513,7 @@ Use small authorized fixtures with the main 1.7B Base model shapes.
 
 **Requires** S03  ·  **Spec** §§1–2 and §4 “Quantizer Validation”
 
-Freeze S03’s sampled manifest and calibration sets. Verify decoded quotas, run each unique cell in resumable shards and write domain tables and curves to the R01 directory under `runs/` using S03’s layout.
+Use the [S03 sweep](#s03-build-the-reconstruction-sweep) to sample the full study, verify decoded quotas and freeze the manifest and calibration sets. Save completed results in the R01 directory under `runs/`. On resume, verify the run inputs and score only missing combinations. Build domain tables and curves from the saved results.
 
 **Acceptance.** Account for 10 h each of speech, music and environmental audio, all 62 levels and every S03 condition. Report mean, SD, valid counts, exclusions and in-sample flags. Highlight L=25, r=3 and the original r=1 linear reference. Discuss range sensitivity without recalibrating M1. Record Local run IDs, manifest fingerprints and output paths. Verify the preliminary script and plots are unchanged.
 

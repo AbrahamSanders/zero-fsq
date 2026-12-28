@@ -23,20 +23,16 @@ External dependencies use their libraries' native caches. The Qwen loader
 respects the environment's Hugging Face cache settings, including the
 default `HF_HOME`. All runs can reuse the same pinned snapshot.
 
-On Local, download the 0.6B Base model and fast tokenizer (about 1.2 GB)
-once if the pinned revision is missing from the Hub cache.
-
-```bash
-CUDA_VISIBLE_DEVICES="" python -c "from scripts.stack import load_qwen; load_qwen()"
-```
+If the 0.6B Base model and fast tokenizer are missing from the Hub cache,
+use `hf download` on Local with the repository ID and `--revision` from the
+[0.6B checkpoint](../scripts/stack.py) (about 1.2 GB).
 
 Run the same offline CPU checks on Local or inside an EmpireAI Beta
 `beta_test` job. On Beta, first stage the pinned snapshot in the Hub cache
 used by the job. Preserve its relative links and target files during transfer.
 
 ```bash
-CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 HF_HUB_OFFLINE=1 \
-    python -m pytest -m integration scripts/tests/test_stack.py -v
+HF_HUB_OFFLINE=1 python -m pytest -m integration scripts/tests/test_stack.py -v
 ```
 
 The [stack tests](../scripts/tests/test_stack.py) check installed versions and
@@ -54,19 +50,19 @@ Cache both pinned models first. GPU and distributed checks are covered in
 
 ## Calibrate and check VibeVoice
 
-Create the shared M1 calibration on CPU from the pinned
+Run the [calibration script](../scripts/calibrate.py) on CPU to create the
+shared M1 calibration from the pinned
 [`microsoft/VibeVoice-AcousticTokenizer`](../scripts/stack.py). The first run
 downloads the weights and matching feature extractor into the native Hub cache.
 Set `HF_HUB_OFFLINE=1` to require cached files.
 
 ```bash
-CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 \
-    python -m scripts.calibrate runs/s02/review --seed 0
+python -m scripts.calibrate runs/s02/review --seed 0
 ```
 
-Each invocation of the [calibration script](../scripts/calibrate.py) makes
-one fresh pass through the frozen encoder with `sample=False`. The 30 s probe
-goes directly to `codec.model` to preserve its standard deviation of 0.08.
+Each invocation makes one fresh pass through the frozen encoder with
+`sample=False`. The 30 s probe goes directly to `codec.model` to preserve
+its standard deviation of 0.08.
 Its 720,000 samples already fill 225 complete hops.
 [Section 2](specs/zfsq_training_free_sq_spec.md#2-quantizer-implementation-specification)
 defines the filter and per-channel quantile. Use a new output directory if
@@ -81,65 +77,22 @@ The output directory contains three files.
 | `run.json` | [Run record](#use-a-run-record) with the seed, probe SHA-256, codec revision, precision and software. `state.artifacts` maps relative filenames to SHA-256 checksums. |
 
 Use `state.fingerprint` to identify the calibration in downstream caches.
-Share the two quantizer files across shards, ranks, ordinal loss and export.
-The package loads them directly from a local directory, independently of the
-seed, record, codec and experiment dependencies.
+Only the two quantizer files are needed to load the calibration. See the
+[README](../README.md#basic-use) for package usage.
 
-```python
-from zero_fsq import ZeroFSQ
-
-quantizer = ZeroFSQ.from_pretrained("runs/s02/review")
-```
-
-The [codec adapter](../scripts/codec.py) accepts 24 kHz mono floating-point
-audio shaped `[B, 1, samples]`. Each hop of 3,200 samples produces one frame
-at 7.5 Hz. The native layout is `[B, frames, 64]` even for 64 frames.
-The pinned feature extractor normalizes each waveform in the call to a
-target RMS of −25 dBFS, limits peaks and right-pads to a whole hop. For a
-complete recording, call `codec.encode(audio)` without a stream.
-
-For live input, allocate a fresh `CodecStream` for each recording and keep
-it across calls, including any intervening text. Each chunk gets its own
-gain. All chunks except the last must contain whole hops to avoid inserting
-padding midstream. This example uses the quantizer above and a synthetic
-clip with one complete hop and one partial hop.
-
-```python
-import torch
-from scripts.codec import CodecStream, load_codec
-from scripts.records import recording_id
-
-codec = load_codec(local_files_only=True)
-stream = CodecStream(recording_id("fixture", "mix"))
-audio = torch.randn(1, 1, 5000, generator=torch.Generator().manual_seed(42)) * 0.08
-first_chunk, last_chunk = audio.split([3200, 1800], dim=-1)
-first = codec.encode(first_chunk, stream=stream)
-last = codec.encode(last_chunk, stream=stream, final=True)
-valid_samples = first.valid_samples + last.valid_samples
-latents = torch.cat([first.latents, last.latents], dim=1)
-indices = quantizer.encode(latents)
-frames = quantizer.decode(indices)
-blocks = [codec.decode(frame, stream=stream) for frame in frames.split(1, dim=1)]
-waveform = torch.cat(blocks, dim=-1)
-restored = waveform[..., :valid_samples]
-assert restored.shape == audio.shape
-```
-
-The encoder and decoder keep separate caches. Remove final right padding
-once after concatenation. For generated frames, keep all decoded samples.
-
-The [offline comparison](../scripts/tests/test_vibevoice.py) isolates cache
-behavior by concatenating independently normalized chunks and passing that
-waveform directly to the underlying encoder once. Normalizing the original
-recording in one call would apply a different gain. The test also checks
-continuous and quantized playback and prints first, last and maximum errors.
-See the [S02 record](plans/zfsq_implementation_plan.md#s02-validate-vibevoice-and-the-reference-zfsq)
-for tolerances and results.
+With the model cached, run the [VibeVoice integration tests](../scripts/tests/test_vibevoice.py)
+to check complete recordings, streaming, scale reload and playback.
 
 ```bash
-CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=4 HF_HUB_OFFLINE=1 \
-    python -m pytest -m integration scripts/tests/test_vibevoice.py -v -rP
+HF_HUB_OFFLINE=1 python -m pytest -m integration scripts/tests/test_vibevoice.py -v -rP
 ```
+
+The [codec adapter](../scripts/codec.py) uses the feature extractor's own
+normalization and padding for each recording or live chunk. To isolate the
+encoder cache, the streaming test compares against one uncached pass over
+the same independently normalized chunks joined together. See the
+[S02 record](plans/zfsq_implementation_plan.md#s02-validate-vibevoice-and-the-reference-zfsq)
+for the reference, tolerance and result of each comparison.
 
 ## Use a run record
 

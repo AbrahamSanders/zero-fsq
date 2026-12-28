@@ -66,7 +66,8 @@ quantizer = ZeroFSQ.from_pretrained("runs/checkpoint")
 ```
 
 See the [experiment guide](docs/experiments.md#calibrate-and-check-vibevoice)
-for the shared VibeVoice calibration and streaming example.
+for the shared VibeVoice calibration and the [integration tests](scripts/tests/test_vibevoice.py)
+for a runnable streaming example.
 
 ## Development
 

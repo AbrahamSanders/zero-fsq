@@ -19,7 +19,26 @@ from zero_fsq import ZeroFSQ
 def codec() -> VibeVoice:
     """Stand in for the pinned codec without requiring Transformers or its weights."""
     model = Mock(device=torch.device("cpu"), dtype=torch.float32)
-    return VibeVoice(model, Mock())
+    extractor = Mock(pad_to_multiple_of=HOP)
+    return VibeVoice(model, extractor)
+
+
+def test_extractor_padding_mismatch() -> None:
+    """Warn at construction and leave the extractor's padding configuration intact."""
+    extractor = Mock(pad_to_multiple_of=1600)
+    with pytest.warns(UserWarning, match="pad_to_multiple_of=1600.*3200"):
+        VibeVoice(Mock(), extractor)
+    assert extractor.pad_to_multiple_of == 1600
+
+
+def test_missing_final_frame(codec: VibeVoice) -> None:
+    """A partial hop still requires a frame even if the extractor omits padding."""
+    audio = torch.zeros(1, 1, HOP + 1)
+    codec.feature_extractor.return_value = SimpleNamespace(input_values=audio)
+    latents = torch.zeros(1, 1, CHANNELS)
+    codec.model.encode.return_value = SimpleNamespace(latents=latents)
+    with pytest.raises(ValueError, match=r"Expected latent shape \(1, 2, 64\)"):
+        codec.encode(audio)
 
 
 def test_square_layout(codec: VibeVoice) -> None:
@@ -68,7 +87,7 @@ def test_stream_boundaries(codec: VibeVoice) -> None:
     assert last.valid_samples == 1
     assert codec.model.encode.call_args.kwargs == {"sample": False, "use_cache": True, "padding_cache": encoder_cache}
     assert codec.feature_extractor.call_args.args[0][0].shape == (1,)
-    assert codec.feature_extractor.call_args.kwargs == {"sampling_rate": SAMPLE_RATE, "pad_to_multiple_of": HOP}
+    assert codec.feature_extractor.call_args.kwargs == {"sampling_rate": SAMPLE_RATE}
     assert torch.equal(codec.model.encode.call_args.args[0], padded)
     decoded = codec.decode(last.latents, stream=stream)
     codec.model.decode.assert_called_with(frame, use_cache=True, padding_cache=decoder_cache)
