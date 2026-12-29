@@ -14,7 +14,7 @@ dependencies = ["torch>=2.0"]
 dynamic = ["optional-dependencies"]
 
 [tool.setuptools.dynamic.optional-dependencies]
-experiments = {file = ["scripts/requirements.txt"]}
+experiments = {file = ["scripts/requirements.txt", "scripts/requirements-sweep.txt"]}
 dev = {file = ["scripts/requirements-dev.txt"]}
 
 [tool.setuptools.packages.find]

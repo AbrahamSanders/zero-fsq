@@ -1,7 +1,8 @@
 # Experiment setup and run records
 
 Run these commands at the checkout root with Python 3.11 or newer. The
-[`experiments` extra](../scripts/requirements.txt) pins the shared stack.
+`experiments` extra installs the [shared stack](../scripts/requirements.txt)
+and the [reconstruction dependencies](../scripts/requirements-sweep.txt).
 The [development extra](../scripts/requirements-dev.txt) supplies pytest, Ruff
 and NumPy for the adapter tests.
 Use both on Local and EmpireAI Beta.
@@ -93,6 +94,104 @@ encoder cache, the streaming test compares against one uncached pass over
 the same independently normalized chunks joined together. See the
 [S02 record](plans/zfsq_implementation_plan.md#s02-validate-vibevoice-and-the-reference-zfsq)
 for the reference, tolerance and result of each comparison.
+
+## Run the reconstruction sweep
+
+The [sweep](../scripts/sweep.py) implements the
+[quantizer validation study](specs/zfsq_training_free_sq_spec.md#quantizer-validation).
+First [calibrate VibeVoice](#calibrate-and-check-vibevoice). The default
+calibration directory is `runs/s02/review`. Pass `--calibration-dir` to use a
+different S02 run. The sweep checks both saved files, the codec revision and
+the regenerated probe against the S02 record. It never updates the M1 scales.
+
+For a short CPU check with cached weights, the integration tests generate
+synthetic FLACs and exercise shuffling, scoring, interruption and recovery.
+
+```bash
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 python -m pytest -m integration scripts/tests/test_audioset.py scripts/tests/test_sweep.py
+```
+
+For a live check, select an available GPU after inspecting `nvidia-smi`, set
+`CUDA_VISIBLE_DEVICES` to its index and run one process. Omit `--device cuda`
+to run on CPU. Both commands use seed 0, two VAE draws per clip and batches
+of up to 12 reconstructions by default.
+
+```bash
+# S03 acceptance pilot with 15 seconds per domain
+OMP_NUM_THREADS=4 python -m scripts.sweep runs/s03/pilot --event-pilot --seconds 15 --seed 0 --device cuda
+
+# R01 full study with 10 hours per domain
+OMP_NUM_THREADS=4 python -m scripts.sweep runs/r01/study --seconds 36000 --seed 0 --device cuda
+```
+
+Use `--levels 3 25 64` in a fresh run directory for a shorter check. The
+default covers every integer from 3 to 64. Include 25 in any subset for the
+shared operating point. See the [S03 record](plans/zfsq_implementation_plan.md#s03-build-the-reconstruction-sweep)
+for measured resource use and the full-run estimate.
+
+### How the sample is frozen
+
+The [sampler](../scripts/audioset.py) uses Hugging Face Datasets with the
+default Hub and Datasets caches. It pins the
+[AudioSet snapshot](https://huggingface.co/datasets/agkphysics/AudioSet/tree/0c609e8302cf139307f639c57652032af0a88041)
+and reads `unbalanced`, split `train`. The full run uses a seeded
+[streaming shuffle](https://huggingface.co/docs/datasets/stream#shuffle)
+of the shards and a 128-row buffer. This gives a repeatable approximate
+shuffle with bounded memory. The ordered manifest records the selected
+positions, hashed video IDs, ontology labels, decoded lengths, used lengths,
+waveform hashes and exclusion reasons. Streaming inputs use this fingerprint
+in place of a materialized Dataset fingerprint.
+
+The v1 mapping expands Speech, Music, and the union of Animal, Natural sounds
+and Sounds of things through the snapshot's ontology. It excludes IDs shared
+by multiple groups. Every label must map to the same domain. The first
+occurrence of each video ID takes precedence. SoundFile decodes the FLAC,
+then the sampler averages channels and resamples to 24 kHz with SoXR HQ.
+It counts valid samples in shuffled order, trimming only the final clip in
+each domain. It logs undecodable, invalid and constant references. Network
+errors stop the run so they cannot change the sample silently.
+
+`--event-pilot` limits the candidate pool to a seeded permutation of the
+first 800 metadata rows. It restricts the Music branch to isolated wood
+block and gong labels. The [viewer](https://huggingface.co/docs/dataset-viewer/rows)
+locates individual FLACs by row, checked against the revision, ID and labels.
+Datasets downloads just the selected events. This pilot checks ingestion and
+cost. Its two percussion clips cannot establish general music quality.
+Omit the flag for the ordinary stream, including R01.
+
+### Scores and restart
+
+Give each run its own empty directory under `runs/`. Restart with the
+identical command. After the manifest is frozen, `HF_HUB_OFFLINE=1` suffices
+with the model cached. A stop during sampling restarts the seeded stream.
+Later stops reuse completed latent files and committed score batches.
+Use a new directory for different inputs, including CPU thread count,
+device, batch size, seed, levels or draw count.
+
+| Artifact | Contents |
+| --- | --- |
+| `run.json`, `manifest.json` | Resolved inputs, timings, peak memory, fingerprints, mapping, clip order and exclusions |
+| `audio/`, `latents/` | Original mono FP32 samples and per-clip tensors, draw seeds and continuous SI-SDR controls |
+| `calibration.json` | Per-channel scales, cached tensor checksums, pink draw seeds and probe RMS and scale changes at each amplitude |
+| `scores.sqlite` | `scores` keyed by clip, draw, level and condition. Join `scores.condition` to `grids.name` for the source, transform, range and scale hash |
+| `scale.csv`, `shape.csv` and corresponding PNGs | Per-domain counts, mean and population SD in dB, calibration overlap and curves highlighting L=25 |
+| `diagnostics.csv` | L=25, r=3 encoder mean and sampled comparisons, outside-range fraction, mean absolute index displacement and fraction of changed indices |
+
+Both continuous and quantized SI-SDR use the same original reference.
+The codec feature extractor normalizes and pads the encoder input. The
+scorer removes the right padding and subtracts the continuous score from the
+quantized score. Each clip gets equal weight. Pooled and matching-domain
+real scales are marked in-sample. Both main tables share the single
+pink softsign r=3 measurement at each level.
+
+Draw zero uses encoder means. For each positive draw, the same cached
+sample supplies its continuous control and all three softsign comparisons
+with deterministic pink, sampled pink and sampled pooled real scales.
+`--draws` controls both real and pink draws. Diagnostics give each
+clip-draw pair equal weight. Index displacement compares to the mean
+encoding with that condition's own scales. Probe checks keep sampling off
+and compare the same noise at SD 0.02, 0.04, 0.08 and 0.16 and after
+feature extraction. Channel deltas use the saved S02 scales as the reference.
 
 ## Use a run record
 

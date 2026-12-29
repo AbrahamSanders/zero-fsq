@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import platform
 from dataclasses import asdict
 from pathlib import Path
@@ -10,9 +11,10 @@ from tempfile import TemporaryDirectory
 import torch
 
 from scripts.codec import CHANNELS, HOP, SAMPLE_RATE, load_codec
-from scripts.records import RunInputs, check_run_directory, fingerprint, save_run
+from scripts.records import RunInputs, check_run_directory, fingerprint, load_run, save_run
 from scripts.stack import CODEC, experiment_versions
 from zero_fsq import ZeroFSQ
+from zero_fsq.quantizer import _pink_noise
 
 
 def _inputs(quantizer: ZeroFSQ, seed: int) -> RunInputs:
@@ -40,6 +42,34 @@ def _inputs(quantizer: ZeroFSQ, seed: int) -> RunInputs:
         precision="float32",
         software=software,
     )
+
+
+def load_calibration(directory: Path) -> tuple[ZeroFSQ, torch.Tensor, int, str]:
+    """Verify a shared S02 run, including its recipe and both quantizer files."""
+    record = json.loads((directory / "run.json").read_text())
+    seed = record["inputs"]["seeds"]["probe"]
+    inputs = _inputs(ZeroFSQ(), seed)
+    record = load_run(directory, inputs)
+    state = record["state"]
+    artifacts = {}
+    for name in ("quantizer_config.json", "quantizer.pt"):
+        artifacts[name] = hashlib.sha256((directory / name).read_bytes()).hexdigest()
+    identity = fingerprint([inputs.cache_key, state["probe_sha256"], artifacts])
+    if artifacts != state["artifacts"] or identity != state["fingerprint"]:
+        raise ValueError("S02 calibration fingerprint mismatch")
+    quantizer = ZeroFSQ.from_pretrained(directory)
+    if quantizer.config != ZeroFSQ().config:
+        raise ValueError("Expected the S02 operating point")
+    # FFT roundoff depends on the CPU thread count. Replay the original probe exactly.
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(record["hardware"]["threads"])
+        probe = _pink_noise(SAMPLE_RATE, 30, 0.08, seed, torch.device("cpu"))
+    finally:
+        torch.set_num_threads(threads)
+    if hashlib.sha256(probe.numpy()).hexdigest() != state["probe_sha256"]:
+        raise ValueError("Could not reproduce the S02 probe")
+    return quantizer, probe, seed, identity
 
 
 def calibrate(output_dir: Path, *, seed: int = 0) -> ZeroFSQ:

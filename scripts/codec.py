@@ -87,6 +87,7 @@ class VibeVoice(torch.nn.Module):
         audio: torch.Tensor,
         *,
         sample_rate: int = SAMPLE_RATE,
+        sample: bool = False,
         stream: CodecStream | None = None,
         final: bool = False,
     ) -> EncodedAudio:
@@ -94,6 +95,7 @@ class VibeVoice(torch.nn.Module):
 
         Each call normalizes each waveform separately. Non-final streaming chunks
         must contain whole hops to keep padding out of the middle of the stream.
+        Only the reconstruction diagnostics request native VAE sampling.
         """
         if sample_rate != SAMPLE_RATE or audio.ndim != 3 or audio.shape[1] != 1 or not audio.is_floating_point():
             raise ValueError("Expected 24 kHz floating-point mono audio shaped [B, 1, samples]")
@@ -113,7 +115,10 @@ class VibeVoice(torch.nn.Module):
 
         # The pinned encoder already returns time before channels, even for T == 64.
         output = self.model.encode(
-            waveform, sample=False, use_cache=stream is not None, padding_cache=stream.encoder_cache if stream else None
+            waveform,
+            sample=sample,
+            use_cache=stream is not None,
+            padding_cache=stream.encoder_cache if stream else None,
         )
         expected = (audio.shape[0], (valid_samples + HOP - 1) // HOP, CHANNELS)
         if output.latents.shape != expected:

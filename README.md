@@ -6,7 +6,9 @@ using a calibrated scale and a softsign transform. The quantizer needs no learne
 
 **Status** — The PyTorch package supports pink-noise calibration, encoding and
 decoding. The [VibeVoice workflow](docs/experiments.md#calibrate-and-check-vibevoice)
-includes the pinned codec, reusable scales and streaming checks.
+includes the pinned codec, reusable scales and streaming checks. The
+[AudioSet reconstruction sweep](docs/experiments.md#run-the-reconstruction-sweep)
+compares scale sources, transforms and ranges on the same recordings.
 
 The [specification](docs/specs/zfsq_training_free_sq_spec.md) describes the method
 and planned experiments. The [implementation plan](docs/plans/zfsq_implementation_plan.md)

@@ -38,11 +38,14 @@ ASR = Checkpoint("CohereLabs/cohere-transcribe-2.0", "e7a14c47621a0b2f905fe22e42
 DIARIZER = Checkpoint("nvidia/Nemotron-3-Diarization", "52a432672732425e4c19765b9fec9b5810e6f4ba")
 
 
-def experiment_versions() -> dict[str, str]:
+def experiment_versions(*, sweep: bool = False) -> dict[str, str]:
     """Record installed versions and reject a mismatch with the shared experiment pins."""
     versions = {}
     manifest = Path(__file__).with_name("requirements.txt")
-    for line in manifest.read_text().splitlines():
+    lines = manifest.read_text().splitlines()
+    if sweep:
+        lines += manifest.with_name("requirements-sweep.txt").read_text().splitlines()
+    for line in lines:
         if not line or line.startswith("#"):
             continue
         requirement = Requirement(line)

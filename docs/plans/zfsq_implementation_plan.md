@@ -1,10 +1,10 @@
 # ZFSQ implementation plan and record
 
-**Global status — S01 and S02 complete. The reconstruction sweep and conversation timeline work can start.**
+**Global status — S01 through S03 complete. Conversation timeline work and the full AudioSet study can start independently.**
 
 | Last updated | Implementation | Main experiments | Optional work | Active stage | Next |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-28 | 2/16 complete | 0/8 complete | 0/3 complete | None | S03, S04 |
+| 2026-12-28 | 3/16 complete | 0/8 complete | 0/3 complete | None | S04, R01 |
 
 **Inputs to confirm for main runs** — Same-speaker pairing status, a separately authorized voice pool for generation, and the EmpireAI Beta account and allocation. Fixture development can proceed. Local has tested the public 0.6B Base checkpoint and its tokenizer.
 
@@ -18,7 +18,7 @@ Relative links assume the `zero-fsq` layout. The specification’s SHA-256 is `3
 | --- | --- | --- | --- |
 | [S01](#s01-pin-the-stack-and-define-run-records) | Pin the stack and define run records | — | Done |
 | [S02](#s02-validate-vibevoice-and-the-reference-zfsq) | Validate VibeVoice and the reference ZFSQ | S01 | Done |
-| [S03](#s03-build-the-reconstruction-sweep) | Build the reconstruction sweep | S02 | Planned |
+| [S03](#s03-build-the-reconstruction-sweep) | Build the reconstruction sweep | S02 | Done |
 | [S04](#s04-prepare-open-yap-conversations-and-timelines) | Prepare Open Yap conversations and timelines | S01 | Planned |
 | [S05](#s05-compile-examples-and-define-the-vocabulary) | Compile examples and define the vocabulary | S02, S04 | Planned |
 | [S06](#s06-adapt-qwen3-and-connect-m1-inputs) | Adapt Qwen3 and connect M1 inputs | S05 | Planned |
@@ -228,7 +228,19 @@ Also compare the same pink realization at the prescribed SD 0.08, after the code
 - **Integration test.** Run the pinned VibeVoice codec on a few fixture clips and a subset of levels including L=25. Exercise both families and verify that paired sampled reconstructions share the same latent draw. Check the run record, manifest, caches, result rows, tables and plots. Interrupt and resume the sweep, then compare its rows and aggregates to an uninterrupted run. Confirm `docs/specs/` is unchanged.
 - **AudioSet pilot.** Run a small sample from each domain to check ingestion, label filtering and decoded durations. Measure elapsed time, peak memory and storage. Estimate R01 cost for 24 × 62 = 1,488 main reconstructions per clip, or 44,640 audio hours for 30 h of input. Budget the supplementary checks separately. Start with a single process and revisit sharding or parallel execution only if the pilot warrants it.
 
-**Record** — [Pending](#stage-record).
+**Implementation notes** — 2026-12-28. Started from `3c026ae` with the spec hash confirmed. The [sweep](../../scripts/sweep.py) uses the [AudioSet sampler](../../scripts/audioset.py), [cached controls](../../scripts/sweep_cache.py), [matched grids and SI-SDR](../../scripts/reconstruction.py) and [SQLite results](../../scripts/sweep_results.py). The [experiment guide](../experiments.md#run-the-reconstruction-sweep) gives the pilot, offline and R01 commands. S02 fingerprint `033ff070f456` supplies the fixed scales. The shared codec defaults to deterministic encoding. Only supplementary checks enable sampling.
+
+Ran `CUDA_VISIBLE_DEVICES=1 OMP_NUM_THREADS=4 python -m scripts.sweep runs/s03/pilot --event-pilot --seconds 15 --seed 0 --device cuda` after checking GPU availability. The run key starts with `d088c1e78b4c`, manifest `1998a4c67f49` and calibration `f0ccabfac864`. The pilot uses individual events from the first 800 metadata rows of the pinned unbalanced training split. The two Music events are isolated wood block and gong. Use the unrestricted seeded stream for R01. No R01 quality conclusions follow from this pilot.
+
+**Pilot results** — One Local H200 NVL, four CPU threads, FP32, batch size 12. Each domain supplied exactly 360,000 valid samples, one 10 s clip and the first 5 s of a second clip. Of 356 candidates, six were accepted, 73 mixed domains, 42 had unmapped labels, 131 arrived after their quota filled and 104 fell outside the pilot percussion selection. All 8,928 main scores and 36 supplementary scores were finite. Recomputed all 4,662 aggregate rows from the database and checked its integrity. A repeat with `HF_HUB_OFFLINE=1` inserted zero scores. A fresh run in `runs/s03/recheck` with `--levels 3 25 64` reproduced the manifest byte for byte and all 468 overlapping result rows exactly.
+
+Wall time was 103.4 s, including 95.92 s of main scoring and 0.413 s of sampled scoring. Peak process RSS was 4,671 MiB and peak allocated CUDA memory was 6,844 MiB. The run occupied 7.08 MB after regenerating the figures with detail panels. Native HF caches are separate.
+
+**R01 estimate** — Scaling 45 s of input by 2,400 to 30 h gives about 64 H200 hours for 44,640 decoded audio hours of main scoring. Two draws add 180 quantized audio hours, about 17 minutes at pilot speed, plus 60 continuous audio hours and the sampled encodes. Budget ingestion, calibration, reporting and storage separately. Expect about 10.4 GB of FP32 audio, 0.65 GB of latents and roughly 2.4 GB of SQLite results for about 10,800 clips, plus metadata, temporary space and library caches. Network speed, clip lengths and GPU contention can change these projections. Retain one resumable process for Local.
+
+**Test results** — Local Python 3.12.13, PyTorch 2.16.0, Transformers 5.27.1, Datasets 5.2.0. Both Ruff checks and `python -m pip check` passed. On four CPU threads with the Hub offline, `python -m pytest` passed 45 tests and `python -m pytest -m integration -v` passed nine. Reports are in `runs/s03/default.xml` and `runs/s03/integration.xml`. The [restart test](../../scripts/tests/test_sweep.py) interrupted after 12 rows. All 234 final rows, the manifest and three CSV files matched the uninterrupted run exactly. Tests also rejected stale inputs and damaged caches. The full streaming path used synthetic Parquet shards. Live AudioSet checks used the selective pilot. R01, cluster runs and the other CI Python versions remain unrun.
+
+**Review settlements** — Shuffled `Audio(decode=False)` examples still requested TorchCodec. Reading the raw Parquet bytes and using SoundFile passed the seeded multi-shard test. An early metadata-only process exited while Arrow still had pending reads. Draining the first metadata shard before selecting the pilot pool resolved the shutdown failure and preserved the selected order. Replaying the S02 FFT with its original CPU thread count reproduced the exact waveform hash. The largest GPU versus S02 CPU scale difference at the prescribed SD was 0.00691 or less. Only the saved S02 scales enter the main pink comparisons. The preliminary script, four plots and spec remain unchanged.
 
 ### S04 Prepare Open Yap conversations and timelines
 

@@ -1,0 +1,4 @@
+soundfile==0.14.0
+soxr==1.2.0
+matplotlib==3.11.2
+fsspec[http]==2026.9.0
