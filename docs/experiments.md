@@ -1,10 +1,11 @@
 # Experiment setup and run records
 
 Run these commands at the checkout root with Python 3.11 or newer. The
-`experiments` extra installs the [shared stack](../scripts/requirements.txt)
-and the [reconstruction dependencies](../scripts/requirements-sweep.txt).
+`experiments` extra installs the [shared stack](../scripts/requirements.txt),
+[reconstruction dependencies](../scripts/requirements-sweep.txt) and
+[Open Yap dependencies](../scripts/requirements-open-yap.txt).
 The [development extra](../scripts/requirements-dev.txt) supplies pytest, Ruff
-and NumPy for the adapter tests.
+and NumPy. It also includes the Open Yap dependencies for offline fixture tests.
 Use both on Local and EmpireAI Beta.
 
 ```bash
@@ -104,6 +105,87 @@ encoder cache, the streaming test compares against one uncached pass over
 the same independently normalized chunks joined together. See the
 [S02 record](plans/zfsq_implementation_plan.md#s02-validate-vibevoice-and-the-reference-zfsq)
 for the reference, tolerance and result of each comparison.
+
+## Prepare Open Yap conversations
+
+The [S04 command](../scripts/prepare_open_yap.py) reads the **full extracted
+delivery** under [data/open-yap-1k](../data/open-yap-1k/README.md). It expects
+`conversations/manifest.json` with dataset version 2.0, transcript schema 1.1
+and the full FLAC inventory. The [Hub preview](https://huggingface.co/datasets/TheAgenticDataCompany/open-yap-1k)
+contains 16 conversations (8.92 hours) in WebDataset archives and has a
+different layout. Use `--data PATH` to point to another parent of `conversations/`.
+
+Run the tests with synthetic two-speaker recordings or audit the local delivery
+on CPU. The audit reads metadata, transcripts and audio headers. It leaves the
+dataset untouched and prints aggregate counts.
+
+```bash
+python -m pytest scripts/tests/test_open_yap.py scripts/tests/test_open_yap_timeline.py
+python -m scripts.prepare_open_yap runs/s04/proposal --seed 2
+```
+
+The run directory contains `manifest.json` with one row per eligible source,
+its split, pseudonymous IDs, timeline path, counts and fingerprints, plus
+excluded conversations and reasons. `run.json` records the input identities,
+versions, seed, duration and speaker statistics, summary coverage and completion
+state. Keep these files private. Use a new run directory for changed inputs.
+
+### Review the split
+
+The [reader](../scripts/open_yap.py) checks the paired track lengths, clocks,
+speaker identities, segment continuity, supplied summary and transcript mapping.
+It excludes a source if required fields or reliable timestamps are missing.
+It never generates a replacement summary. Multiple parts must have contiguous
+indices, segment-local word times, a common summary and the same A/B mapping.
+The source starts at sample zero.
+
+Each pair connects two speakers in a graph. The split keeps connected speakers
+together and takes whole sources before any windowing. It tries 32 seeded
+orders of the components, keeping additions that reduce the distance from 5%
+of the valid audio duration. It retains the closest result. If the graph is
+connected, or only a source-based split reaches 4–6%, the audit proposes
+a source-based split. Check `state.report.shared_speakers` and the validation
+summary count. Any speaker overlap requires explicit acceptance with
+`--allow-speaker-overlap` before writing audio. The [S04 record](plans/zfsq_implementation_plan.md#s04-prepare-open-yap-conversations-and-timelines)
+compares candidate seeds. R02 freezes the final split.
+
+### Write mixtures and timelines
+
+After reviewing the audit, repeat the command with `--materialize`. Allow
+about 346 GB for 1,000 hours of mono FP32 audio plus space for JSON.
+
+```bash
+python -m scripts.prepare_open_yap runs/s04/proposal --seed 2 --materialize
+```
+
+The command writes a pair of files under `processed/<conversation_id>/` for
+each source. For a segmented source, the first part names the directory.
+The writer publishes a directory only after completing both files. Rerunning
+checks the timeline fingerprint and WAV header before reusing it. The audit
+uses file sizes and modification times for FLAC identity. Full content
+verification belongs to the R02 data freeze.
+
+- `mixture.wav` contains the float32 average of A and B, resampled as one
+  stream with SoXR HQ to 24 kHz. It ends at `valid_samples`. The codec adds
+  `padding_samples` zeros only at the end.
+- `timeline.json` (schema 1) keeps the supplied summary, source and speaker IDs,
+  sample offsets, relative paths to the original isolated FLACs for enrollment,
+  words including fillers, and [sentence intervals](../scripts/open_yap_timeline.py).
+  Each speaker's words carry source-clock seconds and their original index
+  within the part. Word ranges and frame ranges are half-open.
+
+Syntok 1.4.4 splits each speaker separately. Equal-length stand-ins for
+numbered bracketed redactions protect punctuation during splitting. The saved
+text uses the original words. The punctuation count includes words ending in
+a period, question mark, exclamation mark or ellipsis, including abbreviations.
+
+Each frame has the identity `(source_id, frame_index)`, starting at zero.
+The unlabeled prefix covers `[0, leading_frames)`. Sentence starts are ordered
+by the original time, then speaker and word index, and rounded once to the
+nearest 3,200-sample frame with ties forward. Each sentence ends at the next
+start or `num_frames`. Colliding starts retain every text and natural stop.
+Only the last in the group receives the ensuing frames. This preserves both
+overlapping speech and intervening silence exactly once before S05 windowing.
 
 ## Run the reconstruction sweep
 

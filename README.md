@@ -9,6 +9,8 @@ decoding. The [VibeVoice workflow](docs/experiments.md#calibrate-and-check-vibev
 includes the pinned codec, reusable scales and streaming checks. The
 [AudioSet reconstruction sweep](docs/experiments.md#run-the-reconstruction-sweep)
 compares scale sources, transforms and ranges on the same recordings.
+[Open Yap preparation](docs/experiments.md#prepare-open-yap-conversations)
+checks speaker splits and aligns sentences to a continuous codec timeline.
 
 The [specification](docs/specs/zfsq_training_free_sq_spec.md) describes the method
 and planned experiments. The [implementation plan](docs/plans/zfsq_implementation_plan.md)
@@ -81,7 +83,7 @@ python -m ruff format --check .
 python -m pytest
 ```
 
-The `dev` extra installs pytest, Ruff and NumPy for the codec adapter tests.
+The `dev` extra installs pytest, Ruff, NumPy and the Open Yap fixture dependencies.
 Default tests run offline on CPU.
 CI runs the same checks on Python 3.11 and 3.14.
 

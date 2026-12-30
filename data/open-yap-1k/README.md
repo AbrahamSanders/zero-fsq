@@ -20,3 +20,7 @@ open-yap-1k/
 │   └── ...
 └── README.md
 ```
+
+Keep `conversations/` unchanged. The [preparation guide](../../docs/experiments.md#prepare-open-yap-conversations)
+explains how to audit the full delivery and create the `processed/` mirror.
+Both trees contain private data and stay out of Git.

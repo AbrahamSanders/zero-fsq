@@ -1,0 +1,4 @@
+networkx>=3.0
+soundfile==0.14.0
+soxr==1.2.0
+syntok==1.4.4

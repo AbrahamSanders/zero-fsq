@@ -1,10 +1,10 @@
 # ZFSQ implementation plan and record
 
-**Global status — S01 through S03 complete. R01 is active on Local. S04 can start independently.**
+**Global status — S01 through S04 complete. R01 is active on Local. S05 can start on fixtures.**
 
 | Last updated | Implementation | Main experiments | Optional work | Active stage | Next |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-30 | 3/16 complete | 0/8 complete | 0/3 complete | R01 | S04 |
+| 2026-12-30 | 4/16 complete | 0/8 complete | 0/3 complete | R01 | S05 |
 
 **Inputs to confirm for main runs** — Same-speaker pairing status, a separately authorized voice pool for generation, and the EmpireAI Beta account and allocation. Fixture development can proceed. Local has tested the public 0.6B Base checkpoint and its tokenizer.
 
@@ -19,7 +19,7 @@ Relative links assume the `zero-fsq` layout. The specification’s SHA-256 is `3
 | [S01](#s01-pin-the-stack-and-define-run-records) | Pin the stack and define run records | — | Done |
 | [S02](#s02-validate-vibevoice-and-the-reference-zfsq) | Validate VibeVoice and the reference ZFSQ | S01 | Done |
 | [S03](#s03-build-the-reconstruction-sweep) | Build the reconstruction sweep | S02 | Done |
-| [S04](#s04-prepare-open-yap-conversations-and-timelines) | Prepare Open Yap conversations and timelines | S01 | Planned |
+| [S04](#s04-prepare-open-yap-conversations-and-timelines) | Prepare Open Yap conversations and timelines | S01 | Done |
 | [S05](#s05-compile-examples-and-define-the-vocabulary) | Compile examples and define the vocabulary | S02, S04 | Planned |
 | [S06](#s06-adapt-qwen3-and-connect-m1-inputs) | Adapt Qwen3 and connect M1 inputs | S05 | Planned |
 | [S07](#s07-implement-masking-and-m1-objectives) | Implement masking and M1 objectives | S06 | Planned |
@@ -287,7 +287,25 @@ The pilot databases passed SQLite integrity and foreign key checks. All 15,624 m
 
 **Acceptance.** Reproduce the interrupted A/B example with A’s tail and silence in B’s interval. Test simultaneous starts, unsorted records, missing timestamps, repeat speakers, source segments and final padding. Verify that intervals cover the source timeline exactly once before windowing and that the two splits share no source IDs.
 
-**Record** — [Pending](#stage-record).
+**Implementation notes** — 2026-12-30. Started from `df2b7b2` with the specification hash confirmed. The [reader and mixer](../../scripts/open_yap.py), [sentence alignment](../../scripts/open_yap_timeline.py) and [audit command](../../scripts/prepare_open_yap.py) implement schema 1. The [experiment guide](../experiments.md#prepare-open-yap-conversations) describes the split, output files, segment assumptions and restart procedure. The [Open Yap dependencies](../../scripts/requirements-open-yap.txt) are separate from the shared and sweep pins.
+
+Audited the full delivery v2.0, transcript schema 1.1, on Local with one CPU thread and CUDA hidden. Both commands read metadata and FLAC headers only. The delivery manifest fingerprint starts with `3429927f6794`. The 1,602 conversations were all unsegmented. One empty summary excluded its source. The remaining 1,601 sources included 239 speakers, 190 of them recurring, in 32 connected components.
+
+```bash
+python -m scripts.prepare_open_yap runs/s04/verified --seed 0
+python -m scripts.prepare_open_yap runs/s04/proposal --seed 2
+```
+
+| Seed | Run key prefix | Manifest prefix | Training sources / hours | Validation sources / hours | Validation speakers / distinct summaries | Shared sources / speakers |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | `e3d0987add83` | `ec53d1aaaebd` | 1,513 / 948.822 | 88 / 49.914 | 28 / 88 | 0 / 0 |
+| 2 | `5ece110afc6f` | `83a56e0ee9e5` | 1,477 / 948.791 | 124 / 49.944 | 32 / 124 | 0 / 0 |
+
+**Test results** — Python 3.12.13, zero GPUs. Both Ruff checks and `python -m pip check` passed. `python -m pytest` passed 68 tests, including 17 [delivery](../../scripts/tests/test_open_yap.py) and [timeline](../../scripts/tests/test_open_yap_timeline.py) checks. See `runs/s04/default.log`. Inspected the wheel under `runs/s04/wheel-uxg3pB/`. PyTorch remains the only unconditional dependency. The §4 interruption gave frame intervals [4500, 4525) and [4525, 4560), with the overlap, A’s tail and silence in B’s interval. Two 16,001-sample fixture parts at 48 kHz produced 16,001 samples at 24 kHz, matching a single resampling pass within 10⁻⁶. Only the last frame needs padding. The real-data audits produced identical timeline fingerprints across seeds for all eligible sources and 26,966,647 frames. Full audio materialization, content checksums and the data freeze belong to R02. The unrelated integration suite, GPU checks and other Python versions did not run.
+
+**Review settlements** — Syntok initially placed boundaries inside 82 conversations’ timed words. The affected tokens ended with punctuation after a bracketed redaction. Replacing all 500 numbered placeholders with equal-length stand-ins for splitting preserved original text and offsets and eliminated these exclusions. The verified audits supersede the initial `runs/s04/audit` trial. Of 9,941,710 timed words including 52,158 fillers, 1,442,024 (14.50%) had terminal punctuation. The splitter found 1,439,088 sentences with 24,533 coincident starts beyond the first at each frame. The tests verify that all labels survive, each frame occurs once and repeated speakers stay together.
+
+Seed 0 leaves only 88 distinct summaries for R07’s 100 prompts. Screening seeds 0–10 on the same eligible sources found seed 2 was the first with at least 100 distinct held-out summaries. Its validation duration is 5.0008% of eligible audio. Use this proposal for R02 review. Neither split is frozen. S05 can proceed on fixtures while the main data-use question remains open. R01 continued in its existing tmux session.
 
 ### S05 Compile examples and define the vocabulary
 
