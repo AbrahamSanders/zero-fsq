@@ -1,10 +1,10 @@
 # ZFSQ implementation plan and record
 
-**Global status — S01 through S03 complete. Conversation timeline work and the full AudioSet study can start independently.**
+**Global status — S01 through S03 complete. R01 is active on Local. S04 can start independently.**
 
 | Last updated | Implementation | Main experiments | Optional work | Active stage | Next |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-30 | 3/16 complete | 0/8 complete | 0/3 complete | None | S04, R01 |
+| 2026-12-30 | 3/16 complete | 0/8 complete | 0/3 complete | R01 | S04 |
 
 **Inputs to confirm for main runs** — Same-speaker pairing status, a separately authorized voice pool for generation, and the EmpireAI Beta account and allocation. Fixture development can proceed. Local has tested the public 0.6B Base checkpoint and its tokenizer.
 
@@ -32,7 +32,7 @@ Relative links assume the `zero-fsq` layout. The specification’s SHA-256 is `3
 | [S14](#s14-score-generated-conversations) | Score generated conversations | S05 | Planned |
 | [S15](#s15-measure-throughput-and-check-reporting) | Measure throughput and check reporting | S08, S12, S13, S14 | Planned |
 | [S16](#s16-qualify-distributed-training-and-inference) | Qualify distributed training and inference | S15 | Planned |
-| [R01](#r01-run-the-audioset-study) | Run the AudioSet study | S03 | Planned |
+| [R01](#r01-run-the-audioset-study) | Run the AudioSet study | S03 | Active |
 | [R02](#r02-freeze-the-main-conversation-data) | Freeze the main conversation data | S05 | Planned |
 | [R03](#r03-fit-the-final-m2-bottleneck-and-encode-groups) | Fit the final M2 bottleneck and encode groups | S09, S10, R02 | Planned |
 | [R04](#r04-train-and-export-m1) | Train and export M1 | S16, R02 | Planned |
@@ -562,7 +562,11 @@ Use the [S03 sweep](#s03-build-the-reconstruction-sweep) to sample the full stud
 
 **Acceptance.** Account for 10 h each of speech, music and environmental audio, all 62 levels and all 42 distinct S03 conditions. Expect 2,604 main and six sampled scores per recording. Report sampled diagnostics separately. Report mean, SD, valid counts, exclusions and in-sample flags. Highlight L=25, r=3 and the original r=1 linear reference. Discuss range sensitivity without recalibrating M1. Record Local run IDs, manifest fingerprints and output paths. Verify the preliminary script and plots are unchanged.
 
-**Record** — [Pending](#stage-record).
+**Implementation notes** — 2026-12-30. Started the full study from `c59a3e2` on Local with [`./scripts/run_r01.sh`](../../scripts/run_r01.sh) in tmux. The [run record](../../runs/r01/study/run.json) has key prefix `d0ea0551b608`. The launcher assigns two scoring workers to H200 NVLs 1 and 0 with batch size 12, FP32, seed 0 and two sampled draws. Sampling finished in 502 s and encoding is underway. See [the log](../../runs/r01.log) and [run directory](../../runs/r01/study/).
+
+**Test results** — Verified the run key and [manifest](../../runs/r01/study/manifest.json) fingerprint (prefix `2b2bb00752b2`). The manifest contains 10,906 unique recordings and 23,654 exclusions. Summing the retained lengths gave exactly 864,000,000 samples at 24 kHz (10 h) per domain across 3,640 speech, 3,616 music and 3,650 environmental recordings.
+
+**Review settlements** — Sampling met all three quotas. The saved configuration covers all 62 levels and 42 main conditions. After the run finishes, verify the merged database against 28,399,224 main and 65,436 sampled scores, then review the reports and preliminary artifacts against the acceptance criteria.
 
 ### R02 Freeze the main conversation data
 

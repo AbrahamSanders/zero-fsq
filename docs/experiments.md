@@ -207,6 +207,11 @@ python -m scripts.sweep runs/s03/revised-pair --event-pilot --seconds 15 --devic
 python -m scripts.sweep runs/r01/study --seconds 36000 --device cuda --workers 2
 ```
 
+On the local H200 server, run [`./scripts/run_r01.sh`](../scripts/run_r01.sh)
+from the checkout root in tmux to start or resume R01. It uses the `zfsq`
+Conda environment, puts the coordinator on GPU 1, scores on GPUs 1 and 0
+and appends the sweep output to `runs/r01.log`.
+
 The default seed is 0. Omit `--workers 2` for a single process and omit
 `--device cuda` for CPU. For a shorter check, use `--levels 3 25 64` in
 a fresh directory. Any subset must include 25. Adjust `--batch-size` for
