@@ -123,7 +123,7 @@ def prepare_calibration(
         means[clip["domain"]].append(item["latents"][0])
         sampled.append(item["latents"][1:].flatten(0, 1))
 
-    # Freeze every grid before evaluating any quantized reconstruction.
+    # Freeze all scale vectors before evaluating any quantized reconstruction.
     scales = {"pink": pink}
     pooled = []
     for domain, parts in means.items():

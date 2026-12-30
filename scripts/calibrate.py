@@ -14,7 +14,6 @@ from scripts.codec import CHANNELS, HOP, SAMPLE_RATE, load_codec
 from scripts.records import RunInputs, check_run_directory, fingerprint, load_run, save_run
 from scripts.stack import CODEC, experiment_versions
 from zero_fsq import ZeroFSQ
-from zero_fsq.quantizer import _pink_noise
 
 
 def _inputs(quantizer: ZeroFSQ, seed: int) -> RunInputs:
@@ -45,14 +44,14 @@ def _inputs(quantizer: ZeroFSQ, seed: int) -> RunInputs:
 
 
 def load_calibration(directory: Path) -> tuple[ZeroFSQ, torch.Tensor, int, str]:
-    """Verify a shared S02 run, including its recipe and both quantizer files."""
+    """Verify a shared S02 run and return the quantizer, original waveform, seed and fingerprint."""
     record = json.loads((directory / "run.json").read_text())
     seed = record["inputs"]["seeds"]["probe"]
     inputs = _inputs(ZeroFSQ(), seed)
     record = load_run(directory, inputs)
     state = record["state"]
     artifacts = {}
-    for name in ("quantizer_config.json", "quantizer.pt"):
+    for name in ("quantizer_config.json", "quantizer.pt", "pink_probe.pt"):
         artifacts[name] = hashlib.sha256((directory / name).read_bytes()).hexdigest()
     identity = fingerprint([inputs.cache_key, state["probe_sha256"], artifacts])
     if artifacts != state["artifacts"] or identity != state["fingerprint"]:
@@ -60,15 +59,11 @@ def load_calibration(directory: Path) -> tuple[ZeroFSQ, torch.Tensor, int, str]:
     quantizer = ZeroFSQ.from_pretrained(directory)
     if quantizer.config != ZeroFSQ().config:
         raise ValueError("Expected the S02 operating point")
-    # FFT roundoff depends on the CPU thread count. Replay the original probe exactly.
-    threads = torch.get_num_threads()
-    try:
-        torch.set_num_threads(record["hardware"]["threads"])
-        probe = _pink_noise(SAMPLE_RATE, 30, 0.08, seed, torch.device("cpu"))
-    finally:
-        torch.set_num_threads(threads)
+    probe = torch.load(directory / "pink_probe.pt", map_location="cpu", weights_only=True)
+    if probe.shape != (1, 1, inputs.config["samples"]) or probe.dtype != torch.float32:
+        raise ValueError("Invalid S02 probe format")
     if hashlib.sha256(probe.numpy()).hexdigest() != state["probe_sha256"]:
-        raise ValueError("Could not reproduce the S02 probe")
+        raise ValueError("S02 probe fingerprint mismatch")
     return quantizer, probe, seed, identity
 
 
@@ -90,10 +85,12 @@ def calibrate(output_dir: Path, *, seed: int = 0) -> ZeroFSQ:
     )
     probe_sha256 = hashlib.sha256(probe.numpy()).hexdigest()
 
-    # Stage both files before replacing any previous artifacts for this run.
+    # Keep the original waveform for diagnostics, separate from the portable quantizer.
     output_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output_dir) as staging:
-        paths = quantizer.save_pretrained(staging)
+        probe_path = Path(staging) / "pink_probe.pt"
+        torch.save(probe, probe_path)
+        paths = (*quantizer.save_pretrained(staging), probe_path)
         artifacts = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
         for path in paths:
             path.replace(output_dir / path.name)

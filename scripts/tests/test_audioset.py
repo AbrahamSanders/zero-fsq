@@ -86,12 +86,17 @@ def test_seeded_stream(monkeypatch: pytest.MonkeyPatch, run_dir: Path) -> None:
     import datasets
     import pyarrow as pa
     import pyarrow.parquet as pq
+    from torchcodec.encoders import AudioEncoder
 
+    waveform = torch.linspace(-0.25, 0.25, 4410)
+    encoder = AudioEncoder(waveform, sample_rate=44100)
+    flac = encoder.to_tensor("flac")
+    data = flac.numpy().tobytes()
     files = []
     for shard in "abc":
         path = run_dir / f"{shard}.parquet"
         rows = [
-            {"video_id": f"{shard}-{i}", "labels": ["speech"], "audio": {"bytes": b"flac", "path": "clip.flac"}}
+            {"video_id": f"{shard}-{i}", "labels": ["speech"], "audio": {"bytes": data, "path": "clip.flac"}}
             for i in range(4)
         ]
         table = pa.Table.from_pylist(rows)
@@ -108,6 +113,9 @@ def test_seeded_stream(monkeypatch: pytest.MonkeyPatch, run_dir: Path) -> None:
 
     monkeypatch.setattr(datasets, "load_dataset", load)
     first = list(audioset.stream_rows(42, False))
-    assert len(first) == 12 and first[0]["audio"]["bytes"] == b"flac"
+    assert len(first) == 12
+    decoded = audioset.decode_audio(first[0])
+    assert decoded.shape == (2400,) and decoded.dtype == torch.float32
+    assert audioset.decode_audio({"audio": {"bytes": b"corrupt", "path": None}}) is None
     assert first == list(audioset.stream_rows(42, False))
     assert first != list(audioset.stream_rows(43, False))

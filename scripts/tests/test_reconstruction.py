@@ -44,8 +44,8 @@ def test_matched_ranges(radius: int) -> None:
     expected = torch.stack([-bound, -bound, bound, bound])
     for level in range(3, 65):
         for shape in ("linear", "softsign", "tanh"):
-            grid = Condition("pink", shape, radius)
-            indices, values = quantize(inputs, scales, grid, level)
+            condition = Condition("pink", shape, radius)
+            indices, values = quantize(inputs, scales, condition, level)
             assert torch.isfinite(values).all() and (values.diff(dim=0) >= 0).all()
             assert indices[:2].eq(0).all() and indices[-2:].eq(level - 1).all()
             torch.testing.assert_close(values[[0, 1, 3, 4]], expected, atol=1e-6, rtol=1e-6)
@@ -81,19 +81,35 @@ def test_calibration_and_overlap() -> None:
 
 def test_paired_results() -> None:
     """Resume a partial level, preserving unique keys and population statistics."""
-    assert len(MAIN) == len(set(MAIN)) == 24 and set(SCALE) & set(SHAPE) == {POINT}
+    assert len(MAIN) == len(set(MAIN)) == 42
+    assert len(SCALE) == 30 and len(SHAPE) == 15
+    transforms = {"linear", "softsign", "tanh"}
+    assert set(SCALE) & set(SHAPE) == {Condition("pink", shape, 3) for shape in transforms}
+    for shape in transforms:
+        assert {c.source for c in SCALE if c.shape == shape and c.radius == 3} == {
+            "pink",
+            "pooled",
+            "speech",
+            "music",
+            "environmental",
+            "c=0.5",
+            "c=1",
+            "c=2",
+            "c=4",
+            "c=8",
+        }
     calibration = {"scales": {g.source: [1.0] for g in MAIN + SAMPLED}}
     with closing(sqlite3.connect(":memory:")) as db:
         initialize(db, "key", calibration)
         for clip, delta in (("a", -1.0), ("b", -3.0)):
             tasks = missing(db, clip, [25, 26], 2)
-            assert len(tasks) == 54 and (0, 25, POINT) in tasks
+            assert len(tasks) == 90 and (0, 25, POINT) in tasks
             row = (clip, 0, 25, POINT.name, "speech", False, 10, 10 + delta, delta, 0, 0, 0)
             with db:
                 db.execute("INSERT INTO scores VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", row)
         initialize(db, "key", calibration)
         tasks = missing(db, "a", [25, 26], 2)
-        assert len(tasks) == 53 and (0, 25, POINT) not in tasks and (1, 25, POINT) in tasks
+        assert len(tasks) == 89 and (0, 25, POINT) not in tasks and (1, 25, POINT) in tasks
         (summary,) = aggregate(db)
         assert (summary["count"], summary["mean_db"], summary["sd_db"]) == (2, -2, 1)
         with pytest.raises(ValueError, match="Stale"):

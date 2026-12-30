@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from scripts.calibrate import calibrate
+from scripts.calibrate import calibrate, load_calibration
 from scripts.codec import CHANNELS, FRAME_RATE, HOP, SAMPLE_RATE, CodecStream, VibeVoice
 from scripts.stack import CODEC
 from zero_fsq import ZeroFSQ
@@ -150,9 +150,18 @@ def test_calibration_record(codec: VibeVoice, run_dir: Path, monkeypatch: pytest
     assert record["state"]["probe_sha256"] == hashlib.sha256(probe.numpy()).hexdigest()
     assert "scales" not in record["state"]
     artifacts = record["state"]["artifacts"]
-    assert set(artifacts) == {"quantizer_config.json", "quantizer.pt"}
+    assert set(artifacts) == {"quantizer_config.json", "quantizer.pt", "pink_probe.pt"}
     for name, checksum in artifacts.items():
         assert hashlib.sha256((run_dir / name).read_bytes()).hexdigest() == checksum
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "set_num_threads", Mock(side_effect=AssertionError("changed thread count")))
+        restored, original, seed, key = load_calibration(run_dir)
+    assert torch.equal(restored.scales, repeated.scales) and torch.equal(original, probe)
+    assert seed == 17 and key == record["state"]["fingerprint"]
+    (run_dir / "pink_probe.pt").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="fingerprint"):
+        load_calibration(run_dir)
+    assert torch.equal(ZeroFSQ.from_pretrained(run_dir).scales, quantizer.scales)
 
     # Re-running calibration is a fresh pass. A different run cannot overwrite these files.
     calibrate(run_dir, seed=17)

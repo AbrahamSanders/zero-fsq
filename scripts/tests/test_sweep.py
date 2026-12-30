@@ -1,7 +1,6 @@
 """Opt-in, offline end-to-end reconstruction checks with the frozen VibeVoice weights."""
 
 import csv
-import io
 import json
 import sqlite3
 from contextlib import closing
@@ -25,22 +24,25 @@ pytestmark = pytest.mark.integration
 
 def _fixtures() -> list[dict]:
     """Make three short stereo FLACs at 48 kHz, each with a partial final codec hop."""
-    import soundfile as sf
+    from torchcodec.encoders import AudioEncoder
 
     data = []
     time = np.arange(4 * HOP) / 48000
     for i, domain in enumerate(DOMAINS):
         wave = np.sin(time * (i + 1) * 1300) * 0.05
-        stereo = np.stack((wave, wave / 2), axis=1)
-        file = io.BytesIO()
-        sf.write(file, stereo, 48000, format="FLAC")
-        data.append({"video_id": domain, "labels": [domain], "audio": {"bytes": file.getvalue()}})
+        stereo = np.stack((wave, wave / 2)).astype(np.float32)
+        samples = torch.from_numpy(stereo)
+        encoder = AudioEncoder(samples, sample_rate=48000)
+        encoded = encoder.to_tensor("flac")
+        data.append(
+            {"video_id": domain, "labels": [domain], "audio": {"bytes": encoded.numpy().tobytes(), "path": None}}
+        )
     return data
 
 
-def _results(directory: Path) -> list[tuple]:
+def _results(directory: Path, name: str = "scores.sqlite") -> list[tuple]:
     """Read in primary-key order to compare independent resumptions exactly."""
-    with closing(sqlite3.connect(directory / "scores.sqlite")) as db:
+    with closing(sqlite3.connect(directory / name)) as db:
         return db.execute("SELECT * FROM scores ORDER BY clip_id, draw, level, condition").fetchall()
 
 
@@ -68,33 +70,40 @@ def test_resume_sweep(run_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     )
     full, resumed = run_dir / "full", run_dir / "resumed"
     result = sweep.run_sweep(full, **options)
-    assert result["new_main"] == 3 * 3 * 24
+    assert result["new_main"] == 3 * 3 * 42
     assert result["new_sampled"] == 3 * 2 * 3
 
-    # Interrupt after the first durable batch. Resume must not re-read the dataset.
+    # Prepare two independent scorers and interrupt the first after its first durable batch.
+    paired = options | {"workers": 2}
+    sweep.run_sweep(resumed, **paired, prepare_only=True)
+    stream.side_effect = AssertionError("resume opened the dataset")
     original = sweep._batch
     with monkeypatch.context() as patch:
 
         def interrupt(*args):
-            """Raise on the second decode, leaving half the first level committed."""
-            if _results(resumed):
+            """Raise on the second decode with a partially committed first level."""
+            if _results(resumed, "worker-0.sqlite"):
                 raise KeyboardInterrupt
             return original(*args)
 
         patch.setattr(sweep, "_batch", interrupt)
         with pytest.raises(KeyboardInterrupt):
-            sweep.run_sweep(resumed, **options)
-    assert len(_results(resumed)) == 12
-    stream.side_effect = AssertionError("resume opened the dataset")
-    again = sweep.run_sweep(resumed, **options)
-    assert again["new_main"] == 216 - 12
+            sweep.run_sweep(resumed, **paired, worker=0)
+    assert len(_results(resumed, "worker-0.sqlite")) == 12
+    second = sweep.run_sweep(resumed, **paired, worker=1)
+    first = sweep.run_sweep(resumed, **paired, worker=0)
+    assert first["new_main"] + second["new_main"] == 378 - 12
+    assert not (resumed / "scores.sqlite").exists()
+    with monkeypatch.context() as patch:
+        patch.setattr(sweep, "load_codec", Mock(side_effect=AssertionError("merge loaded codec")))
+        sweep.run_sweep(resumed, **paired, merge_only=True)
     rows = _results(resumed)
     assert rows == _results(full)
     for name in ("manifest.json", "scale.csv", "shape.csv", "diagnostics.csv"):
         assert (full / name).read_bytes() == (resumed / name).read_bytes()
-    for name in ("scale.png", "shape.png"):
+    for name in ("scale_linear.png", "scale_softsign.png", "scale_tanh.png", "shape.png"):
         assert (resumed / name).read_bytes().startswith(b"\x89PNG")
-    for name, count in (("scale", 90), ("shape", 135), ("diagnostics", 12)):
+    for name, count in (("scale", 270), ("shape", 135), ("diagnostics", 12)):
         with (resumed / f"{name}.csv").open() as file:
             assert len(list(csv.DictReader(file))) == count
 
@@ -121,15 +130,15 @@ def test_resume_sweep(run_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert real_scales(z[0]).tolist() == calibration["scales"][clip["domain"]]
         controls = decode_scores(codec, z, reference)
         saved = {(r[1], r[2], r[3]): r for r in rows if r[0] == clip_id}
-        assert all((0, level, grid.name) in saved for level in options["levels"] for grid in MAIN)
+        assert all((0, level, condition.name) in saved for level in options["levels"] for condition in MAIN)
         assert saved[0, 25, POINT.name][10:] == (0.0, 0.0)
         frames = []
         for draw in (1, 2):
-            for grid in SAMPLED:
-                scale = torch.tensor(calibration["scales"][grid.source])
-                _, values = quantize(z[draw], scale, grid, 25)
+            for condition in SAMPLED:
+                scale = torch.tensor(calibration["scales"][condition.source])
+                _, values = quantize(z[draw], scale, condition, 25)
                 frames.append(values)
-                row = saved[draw, 25, grid.name]
+                row = saved[draw, 25, condition.name]
                 assert row[6] == controls[draw] and row[8] == row[7] - row[6]
         batch = torch.stack(frames)
         scores = decode_scores(codec, batch, reference)
@@ -137,14 +146,14 @@ def test_resume_sweep(run_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     # Never merge scores after changes to the request, a frozen input or the S02 files.
     with pytest.raises(ValueError, match="Stale"):
-        sweep.run_sweep(resumed, **(options | {"seed": 12}))
-    latent_path = resumed / "latents" / f"{clip_id}.pt"
+        sweep.run_sweep(resumed, **(paired | {"seed": 12}))
+    latent_path = full / "latents" / f"{clip_id}.pt"
     latent_path.write_bytes(b"changed")
     with pytest.raises(ValueError, match="latent"):
-        sweep.run_sweep(resumed, **options)
+        sweep.run_sweep(full, **options)
     (resumed / "manifest.json").write_text("{}")
     with pytest.raises(ValueError, match="manifest"):
-        sweep.run_sweep(resumed, **options)
+        sweep.run_sweep(resumed, **paired)
     (calibration_dir / "quantizer.pt").write_bytes(b"changed")
     with pytest.raises(ValueError, match="S02"):
         sweep.run_sweep(full, **options)

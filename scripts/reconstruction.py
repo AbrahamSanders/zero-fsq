@@ -11,7 +11,7 @@ from zero_fsq import ZeroFSQ
 
 @dataclass(frozen=True)
 class Condition:
-    """Identify a grid independently of clip, level count and encoder draw."""
+    """One scale source, transform and range multiplier, evaluated at multiple level counts."""
 
     source: str
     shape: str = "softsign"
@@ -29,19 +29,23 @@ class Condition:
 
 CONSTANTS = (0.5, 1, 2, 4, 8)
 RADII = (1, 2, 3, 4, 6)
+TRANSFORMS = ("linear", "softsign", "tanh")
+SOURCES = ("pink", "pooled", *DOMAINS, *(f"c={c}" for c in CONSTANTS))
 POINT = Condition("pink")
-SCALE = [Condition(source) for source in ("pink", "pooled", *DOMAINS)] + [Condition(f"c={c}") for c in CONSTANTS]
-SHAPE = [Condition("pink", shape, r) for shape in ("linear", "softsign", "tanh") for r in RADII]
+SCALE = [Condition(source, shape, 3) for shape in TRANSFORMS for source in SOURCES]
+SHAPE = [Condition("pink", shape, r) for shape in TRANSFORMS for r in RADII]
 MAIN = list(dict.fromkeys(SCALE + SHAPE))
 SAMPLED = [POINT, Condition("sampled-pink"), Condition("sampled-real")]
 
 
-def quantize(z: torch.Tensor, scales: torch.Tensor, grid: Condition, levels: int) -> tuple[torch.Tensor, torch.Tensor]:
+def quantize(
+    z: torch.Tensor, scales: torch.Tensor, condition: Condition, levels: int
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Return integer indices and FP32 reconstruction for [..., channels] latents."""
-    r = grid.radius
+    r = condition.radius
     b = r / (1 + r)
     z = z.float()
-    if grid.shape == "softsign":
+    if condition.shape == "softsign":
         quantizer = ZeroFSQ(scales.numel(), levels, b)
         quantizer.scales = scales
         indices = quantizer.encode(z)
@@ -49,13 +53,13 @@ def quantize(z: torch.Tensor, scales: torch.Tensor, grid: Condition, levels: int
         return indices, values
 
     # Keep the original linear reference's operation order, including at rounding ties.
-    if grid.shape == "linear":
+    if condition.shape == "linear":
         bound = r * scales
         clipped = z.clamp(-bound, bound)
         norm = (clipped + bound) / (2 * bound)
         indices = (norm * (levels - 1)).round()
         values = (indices / (levels - 1) * 2 - 1) * bound
-    elif grid.shape == "tanh":
+    elif condition.shape == "tanh":
         a = math.atanh(b) / r
         q = torch.tanh(a * (z / scales)) / b
         norm = (q.clamp(-1, 1) + 1) / 2
@@ -63,7 +67,7 @@ def quantize(z: torch.Tensor, scales: torch.Tensor, grid: Condition, levels: int
         q_hat = 2 * indices / (levels - 1) - 1
         values = scales * torch.atanh(b * q_hat) / a
     else:
-        raise ValueError(f"Unknown transform {grid.shape}")
+        raise ValueError(f"Unknown transform {condition.shape}")
     return indices.long(), values
 
 

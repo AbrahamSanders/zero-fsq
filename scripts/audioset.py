@@ -1,7 +1,6 @@
 """Stream pinned AudioSet rows and freeze disjoint, duration-matched 24 kHz references."""
 
 import hashlib
-import io
 import json
 from collections import Counter
 from collections.abc import Iterable, Iterator
@@ -52,14 +51,13 @@ def load_domains() -> dict[str, str]:
 
 def stream_rows(seed: int, event_pilot: bool) -> Iterator[dict]:
     """Shuffle shards and a bounded buffer before decoding. Keep the default HF cache."""
-    from datasets import Dataset, Features, List, Value, load_dataset
+    from datasets import Audio, Dataset, Features, List, Value, load_dataset
     from pyarrow.dataset import ParquetFragmentScanOptions
 
-    # Ask Parquet for the raw FLAC struct. Audio(decode=False) still imports
-    # TorchCodec when Datasets re-encodes shuffled examples.
+    # Defer decoding until after label and quota checks.
     features = Features({"video_id": Value("string"), "labels": List(Value("string"))})
     if not event_pilot:
-        features["audio"] = {"bytes": Value("binary"), "path": Value("string")}
+        features["audio"] = Audio(decode=False)
     rows = load_dataset(
         REPO,
         "unbalanced",
@@ -83,7 +81,7 @@ def stream_rows(seed: int, event_pilot: bool) -> Iterator[dict]:
     yield from dataset.shuffle(seed=seed)
 
 
-def _event_audio(row: dict) -> bytes:
+def _event_audio(row: dict) -> dict:
     """Fetch one selected event through Datasets, rejecting a changed viewer snapshot."""
     from datasets import DownloadManager
 
@@ -99,25 +97,28 @@ def _event_audio(row: dict) -> bytes:
         raise ValueError("AudioSet row mismatch")
     url = next(audio["src"] for audio in item["audio"] if audio["type"] == "audio/flac")
     path = DownloadManager().download(url)
-    return Path(path).read_bytes()
+    return {"path": path, "bytes": None}
 
 
 def decode_audio(row: dict) -> torch.Tensor | None:
     """Return mono 24 kHz FP32 samples or None on a corrupt FLAC. Propagate transport errors."""
-    import soundfile as sf
-    import soxr
+    from datasets import Audio
 
-    data = _event_audio(row) if "offset" in row else (row["audio"] or {}).get("bytes")
-    if not data:
+    data = _event_audio(row) if "offset" in row else row["audio"]
+    if not data or not (data.get("bytes") or data.get("path")):
         return None
+    feature = Audio(sampling_rate=SAMPLE_RATE)
     try:
-        audio, rate = sf.read(io.BytesIO(data), dtype="float32", always_2d=True)
-    except sf.LibsndfileError:
-        return None
-    mono = audio.mean(axis=1)
-    if rate != SAMPLE_RATE and mono.size:
-        mono = soxr.resample(mono, rate, SAMPLE_RATE, quality="HQ")
-    return torch.from_numpy(mono)
+        decoder = feature.decode_example(data)
+        samples = decoder.get_all_samples()
+    except RuntimeError as exc:
+        if "Invalid data found" in str(exc):
+            return None
+        raise
+    if samples.sample_rate != SAMPLE_RATE:
+        raise ValueError("Unexpected TorchCodec sample rate")
+    # Preserve the arithmetic channel mean even when FFmpeg's default mix applies gain.
+    return samples.data.mean(dim=0)
 
 
 def _classify(row: dict, mapping: dict[str, str], seen: set[str]) -> str:

@@ -4,7 +4,7 @@
 
 | Last updated | Implementation | Main experiments | Optional work | Active stage | Next |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-28 | 3/16 complete | 0/8 complete | 0/3 complete | None | S04, R01 |
+| 2026-12-29 | 3/16 complete | 0/8 complete | 0/3 complete | None | S04, R01 |
 
 **Inputs to confirm for main runs** — Same-speaker pairing status, a separately authorized voice pool for generation, and the EmpireAI Beta account and allocation. Fixture development can proceed. Local has tested the public 0.6B Base checkpoint and its tokenizer.
 
@@ -167,7 +167,7 @@ Use EmpireAI’s [hardware overview](https://empireai.freshdesk.com/support/solu
 
 **Implementation notes** — 2026-12-27. Started from `06daab4` with the specification hash confirmed. The first calibration in `runs/s02/calibration/run.json` (fingerprint prefix `74a6b9ddf167`) and its repeat in `runs/s02/recheck/` are historical.
 
-2026-12-28. Reviewed `653c6a5`. Ran `python -m scripts.calibrate runs/s02/review --seed 0` on the cached snapshot. The [calibration script](../../scripts/calibrate.py) passes the 720,000-sample probe directly to the raw encoder to preserve SD 0.08. Its 225 frames yielded exactly the original 64 FP32 scales and probe SHA-256 prefix `1d0f56035c53`. Use `ZeroFSQ.from_pretrained("runs/s02/review")` for M1 and S03. The [quantizer](../../src/zero_fsq/quantizer.py) reads `quantizer_config.json` and `quantizer.pt`. The record contains provenance, relative file paths, checksums and calibration fingerprint prefix `033ff070f456`. See the [experiment guide](../experiments.md#calibrate-and-check-vibevoice) for commands.
+2026-12-28. Reviewed `653c6a5`. Ran `python -m scripts.calibrate runs/s02/review --seed 0` on the cached snapshot. The [calibration script](../../scripts/calibrate.py) passes the 720,000-sample probe directly to the raw encoder to preserve SD 0.08. Its 225 frames yielded exactly the original 64 FP32 scales and probe SHA-256 prefix `1d0f56035c53`. This calibration was used for the initial S03 pilot. The [quantizer](../../src/zero_fsq/quantizer.py) reads `quantizer_config.json` and `quantizer.pt`. The record contains provenance, relative file paths, checksums and calibration fingerprint prefix `033ff070f456`. See the [experiment guide](../experiments.md#calibrate-and-check-vibevoice) for commands.
 
 **Test results** — Local Python 3.12.13, PyTorch 2.16.0, Transformers 5.27.1, AMD EPYC 9335, four CPU threads, zero GPUs. The original run passed 25 default and six integration tests. Its wheel and test evidence remain under `runs/s02/`.
 
@@ -191,6 +191,8 @@ The revised [64-frame fixture](../../scripts/tests/test_vibevoice.py) encoded 20
 
 2026-12-28. The [adapter](../../scripts/codec.py) uses the extractor's configured padding and warns at initialization if it differs from the 3,200-sample hop. The frame count still rounds up from the original sample count so a dropped final frame is detectable. [Unit tests](../../scripts/tests/test_codec.py) cover both cases. The [experiment guide](../experiments.md#calibrate-and-check-vibevoice) links to the executable checks.
 
+2026-12-29. The [calibration script](../../scripts/calibrate.py) now saves the exact waveform separately in `pink_probe.pt`. With the Hub offline and four CPU threads, `python -m scripts.calibrate runs/s02/pink --seed 0` produced the same probe hash and identical FP32 scales as `runs/s02/review`. The new fingerprint starts with `6eb9c6b8d6c1`. Use `runs/s02/pink` for M1 and S03. Loading verifies the saved probe without changing the thread count. The portable quantizer still needs only its two files.
+
 ### S03 Build the reconstruction sweep
 
 **Requires** S02  ·  **Spec** §§1–2 and §4 “Quantizer Validation”
@@ -199,15 +201,16 @@ Use the same sweep script for fixture tests, a small pilot and the [full R01 stu
 
 1. **Sampling.** Use Datasets to sample the unbalanced training split of [agkphysics/AudioSet](https://huggingface.co/datasets/agkphysics/AudioSet) with a fixed seed. Freeze a versioned mapping from ontology IDs to disjoint speech, music and environmental sound categories. Reject ambiguous or unmapped clips, deduplicate video IDs and log exclusions. Fill each domain's quota in sampled order by decoded duration, trimming only the last clip if needed. Use small quotas for the pilot and 10 h per domain for R01.
 2. **Scoring.** Adapt only the preliminary script’s zero-mean SI-SDR calculation in `scripts/`. Importing the script launches its sweep. Cache each clip’s valid samples or stable source, continuous latents and continuous reconstruction score. Measure both SI-SDR scores against **the same original waveform**. Report quantized minus continuous SI-SDR in dB. Align once, remove only known codec padding and log silent or invalid references.
-3. **Sweep.** Support both families below for every integer L=3…64 in each domain. Compare conditions on the same clip IDs. Both families use S02 pink scales with softsign at r=3. Score that combination once per clip and level and reuse it in both sets of tables and plots.
-4. **Results and resume.** Save each completed SI-SDR difference and its calibration provenance in a table keyed by clip ID, level, condition and, when sampling, draw ID. On restart, verify the run inputs and skip keys already in the table. Derive each domain's count, mean and population SD per condition and level from the saved results. Highlight L=25 on each curve.
+3. **Sweep.** Support both families below for every integer L=3…64 in each domain. Compare conditions on the same clip IDs. Both families include S02 pink scales at r=3 for all three transforms. Score each shared condition once per clip and level and reuse it in both sets of tables and plots.
+4. **Results and resume.** Save each completed SI-SDR difference and its calibration provenance in a table keyed by clip ID, level, condition and, when sampling, draw ID. On restart, verify the run inputs and skip keys already in the table. Use NumPy to compute each domain's count, mean and population SD per condition and level from the saved results. Highlight L=25 on each curve.
+5. **Parallel scoring.** Freeze sampling, latents and scales once. Balance workers by duration, keeping each recording on a single worker. Give each worker its own resumable database. Check the assignment, calibration and exact set of score keys before combining rows and computing summaries.
 
 | Family | Hold fixed | Vary |
 | --- | --- | --- |
-| Scale source | Softsign, r=3 | S02 probe, pooled real scales, each domain’s real scales, global c ∈ {0.5, 1, 2, 4, 8} |
-| Range and shape | S02 probe | Linear, softsign, bounded tanh from §4, each at r ∈ {1, 2, 3, 4, 6} |
+| Scale source (30) | Each of linear, softsign and bounded tanh in turn at r=3 | S02 probe, pooled real scales, each domain’s real scales, global c ∈ {0.5, 1, 2, 4, 8} |
+| Transform and range (15) | S02 probe | Linear, softsign, bounded tanh from §4, each at r ∈ {1, 2, 3, 4, 6} |
 
-Use the same per-channel percentile for real scales. Flag pooled and same-domain results as in-sample where clips overlap. The proposed constant and range grids are diagnostic. Keep M1’s operating point fixed.
+Use the same per-channel percentile for real scales. Flag pooled and same-domain results as in-sample where clips overlap. The constant scales and alternative ranges are diagnostic. Keep M1’s operating point fixed.
 
 **Supplementary checks agreed during S02 review.** Start at L=25, r=3. Use the standard feature extractor on each real clip. Pair the same clips across conditions and keep these results separate from the main sweep.
 
@@ -218,17 +221,19 @@ Use the same per-channel percentile for real scales. Flag pooled and same-domain
 | Pink, pooled across seeded VAE draws | Sampled | Does including encoder noise in calibration help? |
 | Real clips, sampled | Sampled | How does a matched real-audio calibration compare? |
 
-For each clip and draw, cache the sampled latent once and use it for both the continuous reference and every quantized reconstruction. Record seeds, draw counts and calibration overlap. Report SI-SDR changes, the fraction of values outside ±3s, and index displacement from deterministic encoding with the same grid. These diagnostics can inform the optional S07 jitter experiment.
+Use two seeded encoder draws per recording and two for the pink probe. For each clip and draw, cache the sampled latent once and use it for both the continuous reference and every quantized reconstruction. Record seeds, draw counts and calibration overlap. Report SI-SDR changes, the fraction of values outside ±3s, and index displacement from deterministic encoding with the same grid. These diagnostics can inform the optional S07 jitter experiment.
 
 Also compare the same pink realization at the prescribed SD 0.08, after the codec feature extractor's normalization and at several controlled amplitudes. Hold encoder sampling off for this comparison. Record effective probe RMS and scale changes by channel.
 
 **Acceptance.** S03 establishes correctness and estimates cost. R01 measures reconstruction quality across all 30 h and 62 levels. S03 has no minimum quality score.
 
-- **Offline unit tests.** Check SI-SDR scale invariance, a 0 dB difference for identical reconstructions and a negative difference for known degradation. Verify finite, matching endpoints across transforms at each r, clipping and even and odd L. Match r=1 linear to the preliminary method and r=3 softsign to S02. Check deterministic sampling, ambiguous and duplicate labels, all 24 unique main conditions per level, paired clip IDs, summary statistics and skipping completed results.
-- **Integration test.** Run the pinned VibeVoice codec on a few fixture clips and a subset of levels including L=25. Exercise both families and verify that paired sampled reconstructions share the same latent draw. Check the run record, manifest, caches, result rows, tables and plots. Interrupt and resume the sweep, then compare its rows and aggregates to an uninterrupted run. Confirm `docs/specs/` is unchanged.
-- **AudioSet pilot.** Run a small sample from each domain to check ingestion, label filtering and decoded durations. Measure elapsed time, peak memory and storage. Estimate R01 cost for 24 × 62 = 1,488 main reconstructions per clip, or 44,640 audio hours for 30 h of input. Budget the supplementary checks separately. Start with a single process and revisit sharding or parallel execution only if the pilot warrants it.
+- **Offline unit tests.** Check SI-SDR scale invariance, a 0 dB difference for identical reconstructions and a negative difference for known degradation. Verify finite, matching endpoints across transforms at each r, clipping and even and odd L. Match r=1 linear to the preliminary method and r=3 softsign to S02. Check deterministic sampling, ambiguous and duplicate labels, all 42 unique main conditions per level, paired clip IDs, summary statistics and skipping completed results.
+- **Integration test.** Run the pinned VibeVoice codec on a few fixture clips and a subset of levels including L=25. Exercise both families and verify that paired sampled reconstructions share the same latent draw. Check the run record, manifest, caches, result rows, tables and plots. Interrupt and resume one worker, merge the workers and compare all rows and aggregates to an uninterrupted single process. Confirm `docs/specs/` is unchanged.
+- **AudioSet pilot.** Run a small sample from each domain to check ingestion, label filtering and decoded durations. Measure elapsed time, peak memory and storage. Compare one and two GPUs. Estimate R01 cost for (30 + 15 − 3) × 62 = 2,604 main reconstructions per clip, or 78,120 audio hours for 30 h of input. Budget the supplementary checks separately.
 
-**Implementation notes** — 2026-12-28. Started from `3c026ae` with the spec hash confirmed. The [sweep](../../scripts/sweep.py) uses the [AudioSet sampler](../../scripts/audioset.py), [cached controls](../../scripts/sweep_cache.py), [matched grids and SI-SDR](../../scripts/reconstruction.py) and [SQLite results](../../scripts/sweep_results.py). The [experiment guide](../experiments.md#run-the-reconstruction-sweep) gives the pilot, offline and R01 commands. S02 fingerprint `033ff070f456` supplies the fixed scales. The shared codec defaults to deterministic encoding. Only supplementary checks enable sampling.
+#### Initial pilot, superseded by the [revised pilot](#revised-pilot)
+
+**Implementation notes** — 2026-12-28. Started from `3c026ae` with the spec hash confirmed. The [sweep](../../scripts/sweep.py) uses the [AudioSet sampler](../../scripts/audioset.py), [cached controls](../../scripts/sweep_cache.py), [quantization and SI-SDR](../../scripts/reconstruction.py) and [SQLite results](../../scripts/sweep_results.py). The [experiment guide](../experiments.md#run-the-reconstruction-sweep) gives the pilot, offline and R01 commands. S02 fingerprint `033ff070f456` supplied the fixed scales. The shared codec defaults to deterministic encoding. Only supplementary checks enable sampling.
 
 Ran `CUDA_VISIBLE_DEVICES=1 OMP_NUM_THREADS=4 python -m scripts.sweep runs/s03/pilot --event-pilot --seconds 15 --seed 0 --device cuda` after checking GPU availability. The run key starts with `d088c1e78b4c`, manifest `1998a4c67f49` and calibration `f0ccabfac864`. The pilot uses individual events from the first 800 metadata rows of the pinned unbalanced training split. The two Music events are isolated wood block and gong. Use the unrestricted seeded stream for R01. No R01 quality conclusions follow from this pilot.
 
@@ -236,11 +241,37 @@ Ran `CUDA_VISIBLE_DEVICES=1 OMP_NUM_THREADS=4 python -m scripts.sweep runs/s03/p
 
 Wall time was 103.4 s, including 95.92 s of main scoring and 0.413 s of sampled scoring. Peak process RSS was 4,671 MiB and peak allocated CUDA memory was 6,844 MiB. The run occupied 7.08 MB after regenerating the figures with detail panels. Native HF caches are separate.
 
-**R01 estimate** — Scaling 45 s of input by 2,400 to 30 h gives about 64 H200 hours for 44,640 decoded audio hours of main scoring. Two draws add 180 quantized audio hours, about 17 minutes at pilot speed, plus 60 continuous audio hours and the sampled encodes. Budget ingestion, calibration, reporting and storage separately. Expect about 10.4 GB of FP32 audio, 0.65 GB of latents and roughly 2.4 GB of SQLite results for about 10,800 clips, plus metadata, temporary space and library caches. Network speed, clip lengths and GPU contention can change these projections. Retain one resumable process for Local.
+**Original 24-condition estimate** — Scaling 45 s of input by 2,400 to 30 h gives about 64 H200 hours for 44,640 decoded audio hours of main scoring. Two draws add 180 quantized audio hours, about 17 minutes at pilot speed, plus 60 continuous audio hours and the sampled encodes. Budget ingestion, calibration, reporting and storage separately. Expect about 10.4 GB of FP32 audio, 0.65 GB of latents and roughly 2.4 GB of SQLite results for about 10,800 clips, plus metadata, temporary space and library caches. Network speed, clip lengths and GPU contention can change these projections. The original pilot used one process.
 
 **Test results** — Local Python 3.12.13, PyTorch 2.16.0, Transformers 5.27.1, Datasets 5.2.0. Both Ruff checks and `python -m pip check` passed. On four CPU threads with the Hub offline, `python -m pytest` passed 45 tests and `python -m pytest -m integration -v` passed nine. Reports are in `runs/s03/default.xml` and `runs/s03/integration.xml`. The [restart test](../../scripts/tests/test_sweep.py) interrupted after 12 rows. All 234 final rows, the manifest and three CSV files matched the uninterrupted run exactly. Tests also rejected stale inputs and damaged caches. The full streaming path used synthetic Parquet shards. Live AudioSet checks used the selective pilot. R01, cluster runs and the other CI Python versions remain unrun.
 
 **Review settlements** — Shuffled `Audio(decode=False)` examples still requested TorchCodec. Reading the raw Parquet bytes and using SoundFile passed the seeded multi-shard test. An early metadata-only process exited while Arrow still had pending reads. Draining the first metadata shard before selecting the pilot pool resolved the shutdown failure and preserved the selected order. Replaying the S02 FFT with its original CPU thread count reproduced the exact waveform hash. The largest GPU versus S02 CPU scale difference at the prescribed SD was 0.00691 or less. Only the saved S02 scales enter the main pink comparisons. The preliminary script, four plots and spec remain unchanged.
+
+#### Revised pilot
+
+**Implementation notes** — 2026-12-29. Revised `ed71009` after review. The [experiment guide](../experiments.md#run-the-reconstruction-sweep) describes the 42 conditions, controls and two sampled encoder draws. The [sampler](../../scripts/audioset.py) uses Datasets with TorchCodec 1.0.0 and the native HF caches. The [sweep](../../scripts/sweep.py) quantizes individual entries on CPU and batches decoding and SI-SDR. The [workers](../../scripts/sweep_shards.py) own disjoint recordings and write separate SQLite files. The [report](../../scripts/sweep_results.py) computes NumPy statistics after the merge and plots each scale comparison separately.
+
+After checking GPU availability, ran these commands on Local with FP32, seed 0, batch size 12 and four CPU threads per process. The thread count was a local tuning choice.
+
+```bash
+CUDA_VISIBLE_DEVICES=1,0 OMP_NUM_THREADS=4 python -m scripts.sweep runs/s03/revised-pair --event-pilot --seconds 15 --device cuda --workers 2
+CUDA_VISIBLE_DEVICES=1 OMP_NUM_THREADS=4 python -m scripts.sweep runs/s03/revised-single --event-pilot --seconds 15 --device cuda
+```
+
+| H200 NVLs | Run key prefix | Calibration prefix | Main scoring | Sampled scoring | Total wall time | Run size |
+| --- | --- | --- | --- | --- | --- | --- |
+| One | `e0e0496e26c9` | `518ae3a75016` | 168.24 s | 0.414 s | 187.48 s | 8.82 MB |
+| Two | `b2cf1eb0e2e6` | `6f514d676775` | 92.53 and 75.70 s | 0.229 and 0.187 s | 109.15 s | 11.06 MB |
+
+Both runs selected the same six clips from 356 candidates with manifest prefix `17d6eeaa71af`. Each domain contributed 360,000 samples, split into 10 s and 5 s. Exclusions matched the initial pilot. Music was limited to wood block and gong events. The two workers handled 25 s and 20 s concurrently, three recordings each. The scoring phase including worker startup took 96.30 s. The highest recorded process RSS was 4,750 MiB. Each worker peaked at 6,845 MiB of PyTorch CUDA allocations. During simultaneous scoring, `nvidia-smi` showed 10,368 MiB per worker plus 694 MiB for the coordinator on the first GPU.
+
+**Test results** — Local Python 3.12.13, PyTorch 2.16.0, Transformers 5.27.1, Datasets 5.2.0 and FFmpeg 6.1.1. Both Ruff checks and `python -m pip check` passed. With the Hub offline and CUDA hidden, `python -m pytest` passed 51 tests and `python -m pytest -m integration -v` passed nine. Reports are in `runs/s03/revised-default.xml` and `runs/s03/revised-integration.xml`. The [restart test](../../scripts/tests/test_sweep.py) interrupted one worker after 12 rows and recovered all 396 rows exactly. The [merge tests](../../scripts/tests/test_sweep_shards.py) rejected stale, incomplete and misassigned results while preserving a prior valid database.
+
+The pilot databases passed SQLite integrity and foreign key checks. All 15,624 main and 36 sampled rows matched exactly between one and two GPUs. The manifest and three CSVs were byte-identical. Independently checked 5,580 scale rows, 2,790 transform and range rows and 12 diagnostic rows against the individual measurements. See `runs/s03/revised-parity.txt`. Repeating the two-worker command with `--merge-only`, the Hub offline, CUDA hidden and one CPU thread reproduced all three CSVs and four figures byte for byte in 1.53 s without scoring.
+
+**Review settlements** — Both workers used the same fixed S02 scales, cached controls and sampled scales. The calibration file fingerprints differ across worker counts because the latent files include the run key. All scale vectors, probe checks and seeds matched. The largest absolute scale difference between GPU and S02 CPU at SD 0.08 was 0.00690. Saving the probe removed the thread override. The public quantizer, spec, preliminary script and figures are unchanged. The ordinary stream was checked with synthetic Parquet shards. Live ingestion used the event pilot. R01, cluster runs and other CI Python versions remain unrun.
+
+**R01 estimate** — For 30 h of audio, main scoring requires 78,120 decoded audio hours. Scaling the pilot by 2,400 gives about 112 H200 hours, or 56 hours on two equally loaded GPUs and about 62 hours with the pilot's imbalance. Two draws add 180 quantized audio hours (about 17 GPU minutes), 60 continuous audio hours and the sampled encodes. Budget sampling, control preparation, merge and reporting separately. With roughly 10,800 recordings, allow about 10.4 GB of FP32 audio, 0.65 GB of latents, 4 GB of worker databases and 4 GB for the combined database, plus temporary space for merging and sorting, metadata and native caches. Clip lengths, network throughput and GPU contention will affect actual costs.
 
 ### S04 Prepare Open Yap conversations and timelines
 
@@ -525,9 +556,9 @@ Use small authorized fixtures with the main 1.7B Base model shapes.
 
 **Requires** S03  ·  **Spec** §§1–2 and §4 “Quantizer Validation”
 
-Use the [S03 sweep](#s03-build-the-reconstruction-sweep) to sample the full study, verify decoded quotas and freeze the manifest and calibration sets. Save completed results in the R01 directory under `runs/`. On resume, verify the run inputs and score only missing combinations. Build domain tables and curves from the saved results.
+Use the [S03 sweep](#s03-build-the-reconstruction-sweep) to sample the full study, verify decoded quotas and freeze the manifest and calibration sets. Save completed results in the R01 directory under `runs/`. On resume, verify the run inputs and score only missing combinations. Verify the combined score rows before building domain tables and curves. See the [revised pilot](#revised-pilot) for the two-GPU estimate.
 
-**Acceptance.** Account for 10 h each of speech, music and environmental audio, all 62 levels and every S03 condition. Report mean, SD, valid counts, exclusions and in-sample flags. Highlight L=25, r=3 and the original r=1 linear reference. Discuss range sensitivity without recalibrating M1. Record Local run IDs, manifest fingerprints and output paths. Verify the preliminary script and plots are unchanged.
+**Acceptance.** Account for 10 h each of speech, music and environmental audio, all 62 levels and all 42 distinct S03 conditions. Expect 2,604 main and six sampled scores per recording. Report sampled diagnostics separately. Report mean, SD, valid counts, exclusions and in-sample flags. Highlight L=25, r=3 and the original r=1 linear reference. Discuss range sensitivity without recalibrating M1. Record Local run IDs, manifest fingerprints and output paths. Verify the preliminary script and plots are unchanged.
 
 **Record** — [Pending](#stage-record).
 

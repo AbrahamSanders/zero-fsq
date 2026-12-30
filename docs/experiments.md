@@ -12,6 +12,10 @@ python -m pip install -e '.[experiments,dev]'
 python -m pip check
 ```
 
+For AudioSet, Hugging Face Datasets uses TorchCodec to decode and resample
+audio. TorchCodec needs FFmpeg's shared libraries on the host. The Local
+checks used FFmpeg 6.1.1.
+
 The [snapshot list and loader](../scripts/stack.py) pair each Qwen3 Base model
 with the tokenizer from the same commit. Use `load_qwen()` for development
 and `load_qwen(MAIN)` for the main comparison. Keep the Transformers release
@@ -58,7 +62,7 @@ downloads the weights and matching feature extractor into the native Hub cache.
 Set `HF_HUB_OFFLINE=1` to require cached files.
 
 ```bash
-python -m scripts.calibrate runs/s02/review --seed 0
+python -m scripts.calibrate runs/s02/pink --seed 0
 ```
 
 Each invocation makes one fresh pass through the frozen encoder with
@@ -69,17 +73,23 @@ Its 720,000 samples already fill 225 complete hops.
 defines the filter and per-channel quantile. Use a new output directory if
 the seed, codec revision or other run inputs change.
 
-The output directory contains three files.
+The output directory contains four files.
 
 | File | Contents |
 | --- | --- |
 | `quantizer_config.json` | Channel count, level count and softsign limit α |
 | `quantizer.pt` | PyTorch state dict with the 64 FP32 scales |
+| `pink_probe.pt` | The exact FP32 waveform passed to the encoder, shaped `[1, 1, 720000]` |
 | `run.json` | [Run record](#use-a-run-record) with the seed, probe SHA-256, codec revision, precision and software. `state.artifacts` maps relative filenames to SHA-256 checksums. |
 
 Use `state.fingerprint` to identify the calibration in downstream caches.
-Only the two quantizer files are needed to load the calibration. See the
-[README](../README.md#basic-use) for package usage.
+M1 loads only the two quantizer files with
+`ZeroFSQ.from_pretrained("runs/s02/pink")`. See the
+[README](../README.md#basic-use) for package usage. The sweep also loads
+the probe for diagnostics and checks the run inputs, file checksums and
+waveform hash. Reusing the original waveform avoids any dependence on
+reproducing an FFT bit for bit on another machine. If an older S02 run
+lacks the waveform, run the command above in a fresh directory.
 
 With the model cached, run the [VibeVoice integration tests](../scripts/tests/test_vibevoice.py)
 to check complete recordings, streaming, scale reload and playback.
@@ -97,37 +107,111 @@ for the reference, tolerance and result of each comparison.
 
 ## Run the reconstruction sweep
 
-The [sweep](../scripts/sweep.py) implements the
+The [sweep](../scripts/sweep.py) measures how much reconstruction quality
+changes when we round VibeVoice's continuous encoder outputs (latents) to
+a finite set of values. It implements the
 [quantizer validation study](specs/zfsq_training_free_sq_spec.md#quantizer-validation).
-First [calibrate VibeVoice](#calibrate-and-check-vibevoice). The default
-calibration directory is `runs/s02/review`. Pass `--calibration-dir` to use a
-different S02 run. The sweep checks both saved files, the codec revision and
-the regenerated probe against the S02 record. It never updates the M1 scales.
+Every comparison uses the same recordings. The main experiment uses the
+encoder's deterministic output. A separate diagnostic asks what changes
+when the encoder adds random variation.
 
-For a short CPU check with cached weights, the integration tests generate
-synthetic FLACs and exercise shuffling, scoring, interruption and recovery.
+### What we compare
+
+Each latent frame has 64 channels. For a channel with scale *s*, the
+quantizer represents values from −*rs* to +*rs* using *L* levels. Values
+outside that range saturate at the endpoints. The transform determines
+the spacing of the levels. Together the channels' representable values
+form the **quantization grid**.
+
+A **condition** specifies where the scales come from, which transform to
+use and the range multiplier *r*. A **family** groups conditions that
+answer one question. We test every condition at each integer *L* from
+3 through 64 in speech, music and environmental sound.
+
+| Family | Question | Conditions per level |
+| --- | --- | --- |
+| Scale source | At *r* = 3, how much do the scales matter for each transform? | 10 sources × 3 transforms = 30 |
+| Transform and range | With S02 pink scales, how do the transform and clipping range interact? | 3 transforms × 5 ranges = 15 |
+
+The transforms are linear, softsign and bounded tanh. The five values of
+*r* are 1, 2, 3, 4 and 6. The ten scale sources are the saved pink-noise
+calibration, all real clips pooled, each of the three domains separately,
+and five constants (0.5, 1, 2, 4 or 8) applied to every channel. For example,
+linear with a constant scale of 2 and *r* = 3 spans −6 to +6 in every channel.
+
+Both families include pink at *r* = 3 for all three transforms. We score
+those three conditions once and include them in both reports. That gives
+**42 distinct conditions × 62 levels = 2,604 main reconstructions per
+recording**. M1, the language model experiment that uses ZeroFSQ, always
+uses the saved pink scales, softsign, *r* = 3 and *L* = 25.
+
+### How one recording is scored
+
+1. Select the recordings once and save each original mono 24 kHz waveform.
+   VibeVoice's feature extractor normalizes and pads a copy for encoding.
+2. Cache the encoder means (`sample=False`, stored as `draw=0`) and two
+   independent, seeded **draws** (`sample=True`, stored as `draw=1` and
+   `draw=2`). A draw is a new set of latents for the same waveform. Decode
+   each set without quantization and save its continuous reconstruction
+   score as a baseline.
+3. Before scoring any conditions, compute the real-audio scales over all
+   frames in each calibration set. Each channel uses the 99.9th percentile
+   of its absolute latent values. The main sweep uses encoder means. Keep
+   the S02 scales fixed so every run compares against the same M1 quantizer.
+4. For each condition and level, quantize the cached means on CPU. A
+   **batch** stacks up to 12 reconstructions of this one recording for a
+   single VibeVoice decoder call and batched scoring. Each entry is quantized
+   individually because its scales, transform or level count can differ.
+5. Remove the codec's right padding and compare each reconstruction with
+   the same original waveform using scale-invariant signal-to-distortion
+   ratio (SI-SDR). Save **SI-SDRi = quantized SI-SDR − continuous SI-SDR**
+   in dB. A negative value means quantization reduced the score.
+
+For the **sampled diagnostic**, repeat steps 4–5 at *L* = 25, softsign,
+*r* = 3. Compare the S02 scales with scales fitted to sampled pink latents
+and to sampled real latents pooled across domains. Use the same draw for
+all three comparisons and its own continuous baseline. With `--draws 2`,
+R01 samples the encoder twice per recording and twice for the saved pink
+probe. Each recording adds six scores. The deterministic reference already appears
+in the main sweep. We also measure the fraction outside ±3*s*, mean absolute
+index displacement and fraction of indices changed relative to the encoder
+means quantized with the same scales.
+
+A separate amplitude check keeps sampling off. It compares the saved pink
+waveform at SD 0.02, 0.04, 0.08 and 0.16 and after feature extraction.
+The record includes the effective RMS and per-channel scale differences
+from S02.
+
+### Commands
+
+First [calibrate VibeVoice](#calibrate-and-check-vibevoice). The sweep
+defaults to `runs/s02/pink`. Use `--calibration-dir` for another S02 run.
+With the model cached, the offline CPU tests exercise synthetic FLACs,
+streaming, scoring, interruption and recovery.
 
 ```bash
-HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 python -m pytest -m integration scripts/tests/test_audioset.py scripts/tests/test_sweep.py
+HF_HUB_OFFLINE=1 python -m pytest -m integration scripts/tests/test_audioset.py scripts/tests/test_sweep.py
 ```
 
-For a live check, select an available GPU after inspecting `nvidia-smi`, set
-`CUDA_VISIBLE_DEVICES` to its index and run one process. Omit `--device cuda`
-to run on CPU. Both commands use seed 0, two VAE draws per clip and batches
-of up to 12 reconstructions by default.
+On a shared server, inspect `nvidia-smi` first and set `CUDA_VISIBLE_DEVICES`
+to the available GPU indices. The following examples use two GPUs. The
+[S03 pilot](plans/zfsq_implementation_plan.md#s03-build-the-reconstruction-sweep)
+used about 10.1 GiB per worker in `nvidia-smi`, plus about 0.7 GiB on the
+first GPU for the coordinator. Allow headroom on each device.
 
 ```bash
 # S03 acceptance pilot with 15 seconds per domain
-OMP_NUM_THREADS=4 python -m scripts.sweep runs/s03/pilot --event-pilot --seconds 15 --seed 0 --device cuda
+python -m scripts.sweep runs/s03/revised-pair --event-pilot --seconds 15 --device cuda --workers 2
 
 # R01 full study with 10 hours per domain
-OMP_NUM_THREADS=4 python -m scripts.sweep runs/r01/study --seconds 36000 --seed 0 --device cuda
+python -m scripts.sweep runs/r01/study --seconds 36000 --device cuda --workers 2
 ```
 
-Use `--levels 3 25 64` in a fresh run directory for a shorter check. The
-default covers every integer from 3 to 64. Include 25 in any subset for the
-shared operating point. See the [S03 record](plans/zfsq_implementation_plan.md#s03-build-the-reconstruction-sweep)
-for measured resource use and the full-run estimate.
+The default seed is 0. Omit `--workers 2` for a single process and omit
+`--device cuda` for CPU. For a shorter check, use `--levels 3 25 64` in
+a fresh directory. Any subset must include 25. Adjust `--batch-size` for
+decoder memory. If CPU contention slows the workers, `OMP_NUM_THREADS`
+can limit threads per process for CPU tensor operations.
 
 ### How the sample is frozen
 
@@ -145,8 +229,9 @@ in place of a materialized Dataset fingerprint.
 The v1 mapping expands Speech, Music, and the union of Animal, Natural sounds
 and Sounds of things through the snapshot's ontology. It excludes IDs shared
 by multiple groups. Every label must map to the same domain. The first
-occurrence of each video ID takes precedence. SoundFile decodes the FLAC,
-then the sampler averages channels and resamples to 24 kHz with SoXR HQ.
+occurrence of each video ID takes precedence. After label and quota checks,
+Datasets decodes each selected FLAC with TorchCodec at 24 kHz. The sampler
+averages the channels to mono, preserving their arithmetic mean.
 It counts valid samples in shuffled order, trimming only the final clip in
 each domain. It logs undecodable, invalid and constant references. Network
 errors stop the run so they cannot change the sample silently.
@@ -159,39 +244,48 @@ Datasets downloads just the selected events. This pilot checks ingestion and
 cost. Its two percussion clips cannot establish general music quality.
 Omit the flag for the ordinary stream, including R01.
 
-### Scores and restart
+### Workers, restart and results
 
-Give each run its own empty directory under `runs/`. Restart with the
-identical command. After the manifest is frozen, `HF_HUB_OFFLINE=1` suffices
-with the model cached. A stop during sampling restarts the seeded stream.
-Later stops reuse completed latent files and committed score batches.
-Use a new directory for different inputs, including CPU thread count,
-device, batch size, seed, levels or draw count.
+Give each run its own directory under `runs/`. Run the same command to
+resume. A stop during sampling restarts the seeded stream. After the
+manifest is saved, the sweep can resume with `HF_HUB_OFFLINE=1` and cached
+model weights. It reuses completed latent files and committed score batches.
+Use a fresh directory for changed inputs such as worker count, device type,
+batch size, seed, levels, draw count or calibration.
+
+With multiple workers the coordinator prepares all recordings and scales
+once. It assigns whole recordings, longest first, to the worker with the
+least audio so far. Each worker uses one GPU and writes its own SQLite
+database. This keeps all comparisons for one recording together and avoids
+competing writes. The coordinator verifies the run, assignments, scales and
+complete score keys, then copies the rows into `scores.sqlite`. No scores
+are averaged during the merge.
+
+For separate jobs, repeat the same multi-worker command with one extra
+flag per invocation. Run `--prepare-only` once, then `--worker 0` and
+`--worker 1` independently for two workers. Expose one GPU to each manual
+worker with `CUDA_VISIBLE_DEVICES`. After both finish, run `--merge-only`.
+Keep `--device cuda` for a CUDA run even though merging uses only the CPU.
+A failed worker can resume from its own database.
 
 | Artifact | Contents |
 | --- | --- |
-| `run.json`, `manifest.json` | Resolved inputs, timings, peak memory, fingerprints, mapping, clip order and exclusions |
-| `audio/`, `latents/` | Original mono FP32 samples and per-clip tensors, draw seeds and continuous SI-SDR controls |
-| `calibration.json` | Per-channel scales, cached tensor checksums, pink draw seeds and probe RMS and scale changes at each amplitude |
-| `scores.sqlite` | `scores` keyed by clip, draw, level and condition. Join `scores.condition` to `grids.name` for the source, transform, range and scale hash |
-| `scale.csv`, `shape.csv` and corresponding PNGs | Per-domain counts, mean and population SD in dB, calibration overlap and curves highlighting L=25 |
-| `diagnostics.csv` | L=25, r=3 encoder mean and sampled comparisons, outside-range fraction, mean absolute index displacement and fraction of changed indices |
+| `run.json`, `manifest.json` | Settings, timings, peak memory, fingerprints, domain mapping, clip order and exclusions |
+| `audio/`, `latents/` | Mono FP32 references, per-recording latents, draw seeds and continuous SI-SDR scores |
+| `calibration.json` | Scale vectors, cached tensor checksums, pink draw seeds and amplitude checks |
+| `worker-N.sqlite`, `worker-N.json` | Each worker's scores and latest timing and memory measurements for multi-worker runs |
+| `scores.sqlite` | Individual measurements keyed by clip, draw, level and condition. Join `scores.condition` to `conditions.name` for the source, transform, range and scale hash |
+| `scale.csv`, `shape.csv` | Summary statistics for the two families |
+| `scale_linear.png`, `scale_softsign.png`, `scale_tanh.png`, `shape.png` | Scale comparisons by transform and the transform and range comparison, highlighting *L* = 25 |
+| `diagnostics.csv` | Deterministic reference and three sampled comparisons, including range and index statistics |
 
-Both continuous and quantized SI-SDR use the same original reference.
-The codec feature extractor normalizes and pads the encoder input. The
-scorer removes the right padding and subtracts the continuous score from the
-quantized score. Each clip gets equal weight. Pooled and matching-domain
-real scales are marked in-sample. Both main tables share the single
-pink softsign r=3 measurement at each level.
-
-Draw zero uses encoder means. For each positive draw, the same cached
-sample supplies its continuous control and all three softsign comparisons
-with deterministic pink, sampled pink and sampled pooled real scales.
-`--draws` controls both real and pink draws. Diagnostics give each
-clip-draw pair equal weight. Index displacement compares to the mean
-encoding with that condition's own scales. Probe checks keep sampling off
-and compare the same noise at SD 0.02, 0.04, 0.08 and 0.16 and after
-feature extraction. Channel deltas use the saved S02 scales as the reference.
+SQLite preserves individual scores so a restart can skip completed work.
+The CSVs summarize all measurements in each domain, condition and level.
+NumPy computes the mean and population SD in dB (`ddof=0`) one group at
+a time. Each recording has equal weight in the main results. Each
+recording–draw pair has equal weight in the sampled summaries. The
+`in_sample` flag identifies evaluations that contributed to their own
+calibration (pooled real or matching domain).
 
 ## Use a run record
 
