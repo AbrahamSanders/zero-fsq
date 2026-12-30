@@ -1,20 +1,23 @@
-"""Measure the effect of quantization on VibeVoice reconstruction quality.
+"""Measure the effect of scalar quantization on VibeVoice reconstruction quality.
 
-Select AudioSet recordings once. Cache each recording's deterministic latents
-and seeded VAE samples (draws), plus the unquantized reconstruction score for
-each encoding. Freeze the scale vectors before scoring any comparisons.
+Terminology
+-----------
+Condition
+    A combination of scale source, quantization transform and range multiplier.
+Family
+    A group of conditions designed to answer one experimental question.
+Quantization grid
+    The set of representable latent values for a condition and level count.
+Draw
+    A stochastic encoder sample for one recording. Draw ID zero is reserved
+    for the deterministic encoder means.
+Batch
+    A collection of reconstructions of one recording decoded and scored
+    together.
+Worker
+    An independent process responsible for scoring a subset of recordings.
 
-A condition specifies a scale source, transform and range multiplier. Together
-with a level count it defines a quantization grid. One family compares scale
-sources for each transform at r=3. The other compares transforms and ranges
-with the saved pink scales. Score their shared conditions once. The main sweep
-uses deterministic encodings. Sampled diagnostics reuse each draw at L=25.
-
-Each worker scores whole recordings. For one recording, quantize conditions
-individually, then decode a batch of reconstructions together. Subtract the
-continuous SI-SDR from the quantized SI-SDR against the same original waveform.
-Commit individual scores to SQLite, verify and combine worker rows, then
-report mean and population SD by domain. See docs/experiments.md for usage.
+See docs/experiments.md for the experimental design, methodology and usage.
 """
 
 import argparse
@@ -355,7 +358,7 @@ def run_sweep(
 
 def main() -> None:
     """Require an explicit destination and duration, defaulting to the full sweep."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("--seconds", type=float, required=True, help="Decoded seconds per domain")
     parser.add_argument("--calibration-dir", type=Path, default=DEFAULT_CALIBRATION)

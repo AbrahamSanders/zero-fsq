@@ -54,6 +54,7 @@
   synthetic inputs and fixed seeds where needed. GPU-bound operations may also be tested automatically, 
   but these tests should be run only on-demand, not with common CI checks or after changing unrelated 
   areas of the code.
+- Pytest runs should output standard logs, not JUnit XML.
 - In the project environment, run `python -m ruff check .`,
   `python -m ruff format --check .`, and `python -m pytest`.
 
@@ -73,7 +74,7 @@
   which checks ran; report any checks that could not run.
 - Update the relevant document and link to it rather than copying instructions.
 - Keep README files environment-manager neutral: use plain `python` commands
-  without the `conda run --no-capture-output -n audio` prefix or
+  without the `conda run --no-capture-output -n zfsq` prefix or
   conda-specific setup instructions. Keep agent environment instructions here
   or in other agent-facing documentation.
 - Documentation should be self-contained. Do not assume the reader will have prior context
