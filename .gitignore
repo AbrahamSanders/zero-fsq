@@ -209,8 +209,8 @@ __marimo__/
 # VS Code
 .vscode/
 
-open-yap-1k/*
-!open-yap-1k/README.md
+data/open-yap-1k/*
+!data/open-yap-1k/README.md
 model-debug*
 output/
 Qwen3*

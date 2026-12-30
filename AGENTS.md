@@ -28,10 +28,10 @@
 
 ### Data Directories:
 
-- `open-yap-1k`: contains the user's copy of the Open Yap 1k dataset, including the `conversations` directory 
-  which includes the source audio and corresponding metadata. Do not modify anything in `open-yap-1k/conversations` directly! 
-  Any transformations and data processing outputs should be placed in a mirror directory `open-yap-1k/processed`.
-  See the [open-yap-1k directory README](open-yap-1k/README.md) for the intended directory structure and further details.
+- `data/open-yap-1k`: contains the user's copy of the Open Yap 1k dataset, including the `conversations` directory 
+  which includes the source audio and corresponding metadata. Do not modify anything in `data/open-yap-1k/conversations` directly! 
+  Any transformations and data processing outputs should be placed in a mirror directory `data/open-yap-1k/processed`.
+  See the [open-yap-1k directory README](data/open-yap-1k/README.md) for the intended directory structure and further details.
 
 ## Code and checks
 

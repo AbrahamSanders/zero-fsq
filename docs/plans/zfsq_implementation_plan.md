@@ -92,10 +92,10 @@ Each frame occupies **one LM position**. All arms share unmodified starting chec
 | `scripts/tests/` | Tests for scripts and experimental workflows. |
 | `docs/specs/` | Specifications, protocols and preliminary validation materials. |
 | `docs/plans/` | Implementation plans and stage records, including this file. |
-| `open-yap-1k/` | User's full delivery of the Open Yap 1k dataset. |
+| `data/open-yap-1k/` | User's full delivery of the Open Yap 1k dataset. |
 | `runs/` | Git-ignored experiment outputs, checkpoints, acceptance artifacts and caches of project-generated data. |
 
-Keep all project content under the checkout root. Keep build metadata at the root and limit package discovery to `src/`. Experiments import the installed quantizer. Give each run its own directory under `runs/` and share project-generated data under `runs/cache/`. Follow the [Open Yap layout](../../open-yap-1k/README.md) for the dataset's `processed/` mirror.
+Keep all project content under the checkout root. Keep build metadata at the root and limit package discovery to `src/`. Experiments import the installed quantizer. Give each run its own directory under `runs/` and share project-generated data under `runs/cache/`. Follow the [Open Yap layout](../../data/open-yap-1k/README.md) for the dataset's `processed/` mirror.
 
 Use native library caches for external dependencies. For Hugging Face Hub downloads, leave `HF_HOME` and the cache directory at their environment defaults. Pin model and tokenizer revisions independently of the cache location.
 
