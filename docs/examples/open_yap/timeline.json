@@ -1,0 +1,71 @@
+{
+  "schema": 2,
+  "splitter": "syntok==1.4.4",
+  "source_id": "example",
+  "speakers": {"A": "x", "B": "y"},
+  "conversation_summary": "Two friends agree on a change of plans.",
+  "source_rate": 48000,
+  "tracks": {
+    "A": {
+      "path": "conversations/example/speaker_a.flac",
+      "samples": 156000,
+      "bytes": 102400,
+      "mtime_ns": 0
+    },
+    "B": {
+      "path": "conversations/example/speaker_b.flac",
+      "samples": 156000,
+      "bytes": 112640,
+      "mtime_ns": 0
+    }
+  },
+  "mixture": "mixture.wav",
+  "sample_rate": 24000,
+  "hop": 3200,
+  "valid_samples": 78000,
+  "padding_samples": 2000,
+  "num_frames": 25,
+  "leading_frames": 8,
+  "sentences": [
+    {
+      "speaker": "B",
+      "start_word": 0,
+      "stop_word": 1,
+      "text": "Yeah.",
+      "onset_seconds": 1.01,
+      "start_frame": 8
+    },
+    {
+      "speaker": "A",
+      "start_word": 0,
+      "stop_word": 1,
+      "text": "Uh-huh.",
+      "onset_seconds": 1.03,
+      "start_frame": 8
+    },
+    {
+      "speaker": "A",
+      "start_word": 1,
+      "stop_word": 2,
+      "text": "No.",
+      "onset_seconds": 2.01,
+      "start_frame": 15
+    },
+    {
+      "speaker": "A",
+      "start_word": 2,
+      "stop_word": 3,
+      "text": "No.",
+      "onset_seconds": 2.06,
+      "start_frame": 15
+    },
+    {
+      "speaker": "B",
+      "start_word": 1,
+      "stop_word": 2,
+      "text": "Okay.",
+      "onset_seconds": 2.8,
+      "start_frame": 21
+    }
+  ]
+}

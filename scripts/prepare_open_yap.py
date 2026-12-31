@@ -19,13 +19,12 @@ DATA = RUNS_DIR.parent / "data" / "open-yap-1k"
 HOLDOUT = 0.05
 
 
-def _audit(data: Path, groups: dict, rate: int, excluded: list[dict]) -> list[dict]:
+def _audit(data: Path, sources: dict, rate: int, excluded: list[dict]) -> list[dict]:
     """Keep compact per-source audit rows in memory and private text in the data tree."""
     rows = []
-    for source, parts in sorted(groups.items()):
-        names = [part["conversation_id"] for part in parts]
+    for source, meta in sorted(sources.items()):
         try:
-            timeline = read_source(data, parts, rate)
+            timeline, stats = read_source(data, meta, rate)
         except (KeyError, TypeError, ValueError, sf.LibsndfileError) as exc:
             if isinstance(exc, KeyError):
                 reason = f"missing {exc.args[0]}"
@@ -35,27 +34,19 @@ def _audit(data: Path, groups: dict, rate: int, excluded: list[dict]) -> list[di
                 reason = "unreadable track"
             else:
                 reason = str(exc)
-            excluded.append(dict(source_id=source, conversations=names, reason=reason))
+            excluded.append(dict(source_id=source, reason=reason))
             continue
 
-        tracks = timeline["words"].values()
-        folder = timeline["parts"][0]["conversation_id"]
         rows.append(
             dict(
                 source_id=source,
-                conversations=[part["conversation_id"] for part in timeline["parts"]],
                 speakers=timeline["speakers"],
                 summary_id=fingerprint(timeline["conversation_summary"]),
                 timeline_id=fingerprint(timeline),
-                timeline=f"processed/{folder}/timeline.json",
+                timeline=f"processed/{source}/timeline.json",
                 valid_samples=timeline["valid_samples"],
                 frames=timeline["num_frames"],
-                words=sum(map(len, tracks)),
-                fillers=sum(w["type"] == "filler" for words in tracks for w in words),
-                punctuated_words=timeline["punctuated_words"],
-                placeholders=timeline["placeholders"],
-                sentences=len(timeline["sentences"]),
-                collisions=timeline["collisions"],
+                **stats,
             )
         )
     return rows
@@ -139,19 +130,28 @@ def split_sources(rows: list[dict], seed: int) -> dict:
 
 
 def prepare(
-    data: Path, run_dir: Path, *, seed: int = 0, write_audio: bool = False, allow_speaker_overlap: bool = False
+    data: Path,
+    run_dir: Path,
+    *,
+    seed: int = 0,
+    write_audio: bool = False,
+    allow_shared_speakers_across_splits: bool = False,
 ) -> dict:
     """Audit the delivery before writing any audio. Return aggregate counts without private text."""
     software = {name: version(name) for name in ("numpy", "syntok", "networkx", "soundfile", "soxr")}
     if f"syntok=={software['syntok']}" != SPLITTER:
         raise RuntimeError(f"Expected {SPLITTER}")
-    delivery, groups, excluded = inventory(data)
+    delivery, sources, excluded = inventory(data)
     rate = delivery["sample_rate"]
-    rows = _audit(data, groups, rate, excluded)
+    rows = _audit(data, sources, rate, excluded)
     report = split_sources(rows, seed)
     report["excluded"] = dict(Counter(item["reason"] for item in excluded))
     for field in ("words", "fillers", "punctuated_words", "sentences", "collisions", "placeholders", "frames"):
         report[field] = sum(row[field] for row in rows)
+    starts = Counter()
+    for row in rows:
+        starts.update(row["starts_per_frame"])
+    report["starts_per_frame"] = dict(starts)
 
     # Bind the split and source timeline identities to the resolved run record.
     fields = ("archive_contents", "dataset_version", "transcript_schema_version", "sample_rate", "total_conversations")
@@ -181,13 +181,15 @@ def prepare(
     save_run(run_dir, inputs, hardware=hardware, state=state, history=[])
     if not write_audio:
         return report
-    if report["shared_speakers"] and not allow_speaker_overlap:
-        raise ValueError("Review speaker overlap in run.json before materializing with --allow-speaker-overlap")
+    if report["shared_speakers"] and not allow_shared_speakers_across_splits:
+        raise ValueError(
+            "Review shared speakers in run.json before materializing with --allow-shared-speakers-across-splits"
+        )
 
     # Reload one source at a time after the split is settled. Complete mirrors are reusable.
     for row in rows:
-        timeline = read_source(data, groups[row["source_id"]], rate)
-        if fingerprint(timeline) != row["timeline_id"]:
+        timeline, stats = read_source(data, sources[row["source_id"]], rate)
+        if fingerprint(timeline) != row["timeline_id"] or stats["words_id"] != row["words_id"]:
             raise ValueError("Source changed since audit")
         materialize(data, timeline)
     state["materialized"] = True
@@ -204,14 +206,18 @@ def main() -> None:
     parser.add_argument(
         "--materialize", action="store_true", help="Write timelines and float mixtures under processed/"
     )
-    parser.add_argument("--allow-speaker-overlap", action="store_true", help="Accept a reviewed source-only split")
+    parser.add_argument(
+        "--allow-shared-speakers-across-splits",
+        action="store_true",
+        help="Accept a reviewed split where some speakers occur in both training and validation",
+    )
     args = parser.parse_args()
     report = prepare(
         args.data,
         args.run_dir,
         seed=args.seed,
         write_audio=args.materialize,
-        allow_speaker_overlap=args.allow_speaker_overlap,
+        allow_shared_speakers_across_splits=args.allow_shared_speakers_across_splits,
     )
     print(json.dumps(report, indent=2))
 

@@ -1,7 +1,11 @@
-"""Map Open Yap's timed words to sentence spans on one continuous codec clock."""
+"""Align Open Yap sentence starts to the recording's 7.5 Hz frames."""
 
 import re
+from collections import Counter
+from collections.abc import Iterator
 from decimal import Decimal
+from itertools import groupby
+from operator import itemgetter
 
 from syntok import segmenter
 
@@ -11,8 +15,8 @@ _TERMINAL = re.compile(r"""[.!?…]["'”’)\]]*$""")
 _PLACEHOLDER = re.compile(r"\[[A-Z_]+_\d+\]")
 
 
-def timed_words(transcript: dict, offset: float, duration: float) -> list[dict]:
-    """Validate segment-local seconds and retain original indices in chronological order."""
+def timed_words(transcript: dict, duration: float) -> list[dict]:
+    """Validate recording-relative seconds and retain original indices in chronological order."""
     if not isinstance(transcript.get("text"), str) or not isinstance(transcript.get("words"), list):
         raise ValueError("missing transcript text or words")
     words = []
@@ -27,12 +31,7 @@ def timed_words(transcript: dict, offset: float, duration: float) -> list[dict]:
             raise ValueError("missing word end")
         if not 0 <= start <= end <= duration:
             raise ValueError("invalid word timing")
-        # Keep decimal ties intact when shifting a segment onto the source clock.
-        words.append(
-            dict(
-                word=text, type=item["type"], start=round(offset + start, 12), end=round(offset + end, 12), index=index
-            )
-        )
+        words.append(dict(word=text, type=item["type"], start=start, end=end, index=index))
 
     # The supplied text must agree with the timed tokens, allowing unordered input records.
     original = " ".join(w["word"] for w in words)
@@ -43,10 +42,10 @@ def timed_words(transcript: dict, offset: float, duration: float) -> list[dict]:
     return words
 
 
-def _sentences(speaker: str, words: list[dict]) -> tuple[list[dict], int]:
+def _sentences(speaker: str, words: list[dict]) -> list[dict]:
     """Map splitter offsets to half-open indices in this speaker's sorted word list."""
     if not words:
-        return [], 0
+        return []
     tokens = [w["word"] for w in words]
     text = " ".join(tokens)
     offsets = {}
@@ -57,7 +56,7 @@ def _sentences(speaker: str, words: list[dict]) -> tuple[list[dict], int]:
 
     # Syntok can split between a bracketed redaction and its punctuation.
     # Give it an equal-length ordinary word, retaining original offsets and text.
-    splitter_text, placeholders = _PLACEHOLDER.subn(lambda m: "X" + "x" * (len(m[0]) - 1), text)
+    splitter_text = _PLACEHOLDER.sub(lambda m: "X" + "x" * (len(m[0]) - 1), text)
     starts = []
     for paragraph in segmenter.analyze(splitter_text):
         for sentence in paragraph:
@@ -79,39 +78,29 @@ def _sentences(speaker: str, words: list[dict]) -> tuple[list[dict], int]:
                 onset_seconds=words[start]["start"],
             )
         )
-    return sentences, placeholders
+    return sentences
 
 
 def align(words: dict[str, list[dict]], valid_samples: int) -> dict:
-    """Partition the 24 kHz mixture into a leading prefix and half-open sentence intervals.
-
-    The codec pads only the last hop. Each (source_id, frame index) occurs once,
-    including frames before the first sentence. Empty spans still have a natural stop.
-    """
+    """Record ordered sentence starts and the unpadded 24 kHz mixture length."""
     if valid_samples <= 0:
         raise ValueError("empty mixture")
     frames = (valid_samples + HOP - 1) // HOP
     sentences = []
-    placeholders = 0
     for speaker in ("A", "B"):
-        turns, count = _sentences(speaker, words[speaker])
+        turns = _sentences(speaker, words[speaker])
         sentences.extend(turns)
-        placeholders += count
     if not sentences:
         raise ValueError("no sentence starts")
     sentences.sort(key=lambda s: (s["onset_seconds"], s["speaker"], s["start_word"]))
 
-    # Snap starts once, rounding half a frame forward. The next start supplies the shared end.
-    boundaries = []
+    # Preserve original order within a frame. Round half a frame forward.
     for sentence in sentences:
         seconds = Decimal(str(sentence["onset_seconds"]))
         frame = int(seconds * SAMPLE_RATE / HOP + Decimal("0.5"))
         if not 0 <= frame <= frames:
             raise ValueError("sentence outside source")
-        boundaries.append(frame)
-    boundaries.append(frames)
-    for i, sentence in enumerate(sentences):
-        sentence.update(start_frame=boundaries[i], stop_frame=boundaries[i + 1])
+        sentence["start_frame"] = frame
 
     return dict(
         sample_rate=SAMPLE_RATE,
@@ -119,9 +108,36 @@ def align(words: dict[str, list[dict]], valid_samples: int) -> dict:
         valid_samples=valid_samples,
         padding_samples=frames * HOP - valid_samples,
         num_frames=frames,
-        leading_frames=boundaries[0],
-        collisions=len(sentences) - len(set(boundaries[:-1])),
-        placeholders=placeholders,
-        punctuated_words=sum(bool(_TERMINAL.search(w["word"])) for track in words.values() for w in track),
+        leading_frames=sentences[0]["start_frame"],
         sentences=sentences,
+    )
+
+
+def sentence_groups(timeline: dict) -> Iterator[tuple[int, int, list[dict]]]:
+    """Yield (start, stop, sentences) for each half-open audio interval in serialization order.
+
+    S05 writes every label and text in the group before one shared audio segment.
+    Frames before the first start remain unlabeled context.
+    """
+    sentences = timeline["sentences"]
+    index = 0
+    for start, items in groupby(sentences, key=itemgetter("start_frame")):
+        group = list(items)
+        index += len(group)
+        stop = sentences[index]["start_frame"] if index < len(sentences) else timeline["num_frames"]
+        yield start, stop, group
+
+
+def alignment_stats(words: dict[str, list[dict]], timeline: dict) -> dict:
+    """Count timed words and shared starts for the audit without storing the words in the timeline."""
+    counts = Counter(len(group) for _, _, group in sentence_groups(timeline))
+    tracks = words.values()
+    return dict(
+        words=sum(map(len, tracks)),
+        fillers=sum(w["type"] == "filler" for track in tracks for w in track),
+        punctuated_words=sum(bool(_TERMINAL.search(w["word"])) for track in tracks for w in track),
+        placeholders=sum(len(_PLACEHOLDER.findall(w["word"])) for track in tracks for w in track),
+        sentences=len(timeline["sentences"]),
+        collisions=len(timeline["sentences"]) - counts.total(),
+        starts_per_frame={str(size): count for size, count in counts.items()},
     )

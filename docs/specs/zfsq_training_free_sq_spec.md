@@ -372,7 +372,7 @@ Align each shared boundary once to the continuous 7.5 Hz frame timeline. Thus si
 [00:10:08.043 - 00:10:14.434] ...
 ```
 
-The interleaved sequence places B's text at the onset of the interjection, before A has finished speaking.
+The interleaved sequence places B's text at the onset of the interjection, before A has finished speaking:
 
 ```text
 A: I didn't go because, you know, it isn't what it used to be.
@@ -384,10 +384,36 @@ A: ...
 
 The second segment contains the end of A's sentence and about 2.4 seconds of silence after it. The label B identifies the speaker whose sentence starts at this boundary. Both voices can be audible in the ensuing audio.
 
+In the case where multiple sentences start at the same frame boundary after rounding, they all
+share the same audio segment. Speaker labels should be written in chronological order by their onset with a space between them. For example, suppose two sentences begin at onsets 1.010 s and 1.030 s and both round to frame 8.
+
+```text
+[00:00:01.010 - 00:00:01.562] B: Yeah.
+[00:00:01.030 - 00:00:01.493] A: Uh-huh.
+```
+
+The resulting serialization is:
+
+```text
+B: Yeah. A: Uh-huh.<|begin_audio|>[audio]<|end_audio|>
+```
+
+This also applies when multiple sentences from the same speaker begin at the same frame boundary, although this may be the result of transcription or alignment error in the source data.
+
+```text
+[00:00:02.010 - 00:00:02.436] A: No.
+[00:00:02.060 - 00:00:02.493] A: No.
+```
+
+```text
+A: No. A: No.<|begin_audio|>[audio]<|end_audio|>
+```
+
 **Training and validation windows**
 
-Split by source conversation before windowing. Build the interleaved stream on the continuous frame timeline, then take windows of **4,500 body frames (10 minutes)** with a stride of **3,600 frames (8 minutes)**. Consecutive full windows overlap by **900 frames (2 minutes)**. Enrollment audio, text and control tokens do not count toward the frame quota. Give each window its own header with the original conversation summary unchanged. Use one window per sequence without packing.
+Split by source conversation before windowing. Build the interleaved stream over the recording's frames, then take windows of **4,500 body frames (10 minutes)** with a stride of **3,600 frames (8 minutes)**. Consecutive full windows overlap by **900 frames (2 minutes)**. Enrollment audio, text and control tokens do not count toward the frame quota. Give each window its own header with the original conversation summary unchanged. Use one window per sequence without packing.
 
+* Keep all labeled sentences at a shared start together in each window containing that frame.
 * Keep the exact frame boundaries even when a cut falls within a sentence. If the window starts partway through an audio segment, retain the remaining frames in the window without repeating the preceding text or `<|begin_audio|>`. If the window ends inside a segment, stop at the last included frame without adding `<|end_audio|>`. Retain a genuine end marker when the segment ends exactly at the cut.
 * Use the first labeled sentence that starts in the window to locate the first supervised token under Section 3. Record the start of its speaker label during serialization. For example, if a window begins with the tail of A’s audio followed by `<|end_audio|>` and B’s next sentence, the first token of B’s label is the first target. A window with no speaker label after the header has no supervised targets.
 * Apply the same rule independently in every window. An eligible target in the overlap contributes in both windows, each time with its own preceding context. Retain a shorter final window if it contributes new targets. Stop as soon as a window reaches the end of the source.
@@ -399,7 +425,7 @@ Split by source conversation before windowing. Build the interleaved stream on t
 3. During generation, continuously decode each acoustic frame through `VibeVoice-AcousticTokenizer` using its *streaming cache*. Preserve the cache across intervening text and append each frame's decoded waveform (3,200 samples at 24 kHz, about 0.133 seconds) in order.
 4. Concatenate the waveform segments to form the complete recording, without overlap-add or crossfading.
 
-The model emits each sentence's text before its audio. Ending at a segment boundary gives it the opportunity to speak the last sentence in full. Retain the completed segment in the text and audio used for evaluation.
+The model emits all the labeled text for a segment before its audio. Ending at a segment boundary gives it the opportunity to finish speaking the final sentences. Retain the completed segment in the text and audio used for evaluation.
 
 This task is simple to formulate but complex to learn. The model must jointly predict conversational content and generate coherent audio with natural prosodic timing in the style of the enrolled speakers. Interruptions require it to continue one speaker's utterance even as another speaker enters. This makes the task a useful test of ZFSQ in a multimodal language modeling setting.
 

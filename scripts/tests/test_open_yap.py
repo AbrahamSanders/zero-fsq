@@ -9,7 +9,8 @@ import soundfile as sf
 import soxr
 
 from scripts.codec import HOP, SAMPLE_RATE
-from scripts.open_yap import inventory, materialize, read_source
+from scripts.open_yap import inventory, materialize, read_source, read_words
+from scripts.open_yap_timeline import sentence_groups
 from scripts.prepare_open_yap import prepare, split_sources
 from scripts.records import fingerprint
 
@@ -22,7 +23,7 @@ def _save(path: Path, **fields) -> None:
     path.write_text(json.dumps(obj | fields))
 
 
-def _conversation(data: Path, name: str, speakers: str, length: int = 16000, **meta) -> Path:
+def _conversation(data: Path, name: str, speakers: str, length: int = 16000) -> Path:
     """Add one short, two-track FLAC pair with the full delivery's file layout."""
     root = data / "conversations"
     folder = root / name
@@ -46,8 +47,7 @@ def _conversation(data: Path, name: str, speakers: str, length: int = 16000, **m
         speaker_b_id=speakers[1],
         duration_seconds=duration,
         conversation_summary="  A supplied summary. ",
-        is_segment="source_conversation_id" in meta,
-        **meta,
+        is_segment=False,
     )
     for label, speaker, level in zip("ab", speakers, (0.75, -0.25), strict=True):
         stem = f"speaker_{label}"
@@ -84,6 +84,7 @@ def test_full_delivery(tmp_path: Path, run_dir: Path) -> None:
     assert report["validation"]["distinct_summaries"] == 1
     assert report["fillers"] == report["punctuated_words"] == 4
     assert report["collisions"] == 2
+    assert report["starts_per_frame"] == {"2": 2}
     assert prepare(tmp_path, run_dir, write_audio=True) == report
     run = json.loads((run_dir / "run.json").read_bytes())
     manifest = json.loads((run_dir / "manifest.json").read_bytes())
@@ -95,18 +96,24 @@ def test_full_delivery(tmp_path: Path, run_dir: Path) -> None:
     assert timeline_path == tmp_path / "processed/one/timeline.json"
     timeline = json.loads(timeline_path.read_bytes())
     assert fingerprint(timeline) == row["timeline_id"]
-    assert timeline["schema"] == 1
+    assert timeline["schema"] == 2
     assert timeline["conversation_summary"] == "  A supplied summary. "
-    assert timeline["words"]["A"][0]["type"] == "filler"
-    assert timeline["words"]["B"][1]["end"] == 0.15
-    tracks = timeline["parts"][0]["tracks"]
+    assert "words" not in timeline
+    assert "parts" not in timeline
+    assert read_words(tmp_path, timeline, "A")[0]["type"] == "filler"
+    assert read_words(tmp_path, timeline, "B")[1]["end"] == 0.15
+    tracks = timeline["tracks"]
     assert tracks["A"]["path"] == "conversations/one/speaker_a.flac"
     assert tracks["B"]["path"] == "conversations/one/speaker_b.flac"
     wave, rate = sf.read(timeline_path.parent / timeline["mixture"], dtype="float32")
     assert wave.ndim == 1 and rate == SAMPLE_RATE
     assert len(wave) == timeline["valid_samples"] == 243201
     assert timeline["padding_samples"] == HOP - 1
-    assert timeline["sentences"][-1]["stop_frame"] == 77
+    assert timeline["num_frames"] == 77
+    signal = np.full(RATE * 10 + 6401, 0.25, dtype=np.float32)
+    signal[-100:] = 0
+    expected = soxr.resample(signal, RATE, SAMPLE_RATE, quality="HQ")
+    np.testing.assert_allclose(wave, expected, atol=1e-6)
     np.testing.assert_allclose(wave[100:-150], 0.25, atol=1e-5)
     assert original == {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
     assert prepare(tmp_path, run_dir, write_audio=True) == report
@@ -119,56 +126,76 @@ def test_full_delivery(tmp_path: Path, run_dir: Path) -> None:
         prepare(tmp_path, run_dir, write_audio=True)
 
 
-def test_segments_share_one_source_clock(tmp_path: Path, run_dir: Path) -> None:
-    """Do not round, resample or pad either part independently at a fractional-hop seam."""
-    length = 16001
-    for i, name in enumerate(("z", "a")):
-        _conversation(
-            tmp_path,
-            name,
-            "xy",
-            length,
-            source_conversation_id="joined",
-            segment_index=i,
-            segment_count=2,
-            segment_start_seconds=i * length / RATE,
-            segment_end_seconds=(i + 1) * length / RATE,
-        )
-    _conversation(tmp_path, "separate", "uv")
-    prepare(tmp_path, run_dir, write_audio=True)
-    rows = json.loads((run_dir / "manifest.json").read_bytes())["sources"]
-    assert [r["source_id"] for r in rows] == ["joined", "separate"]
-    assert rows[0]["split"] != rows[1]["split"]
-    assert rows[0]["conversations"] == ["z", "a"]
-    path = tmp_path / rows[0]["timeline"]
-    timeline = json.loads(path.read_bytes())
-    second = timeline["parts"][1]
-    assert second["start_sample"] == length
-    assert second["tracks"]["A"]["start_word"] == 2
-    assert timeline["words"]["A"][2]["start"] == pytest.approx(length / RATE + 0.02)
-    assert [s["start_frame"] for s in timeline["sentences"]] == [0, 0, 3, 3]
-    assert timeline["num_frames"] == 6 and timeline["padding_samples"] == 3199
-    mixture, _ = sf.read(path.parent / timeline["mixture"], dtype="float32")
-    signal = np.full(length, 0.25, dtype=np.float32)
-    signal[-100:] = 0
-    complete = np.tile(signal, 2)
-    expected = soxr.resample(complete, RATE, SAMPLE_RATE, quality="HQ")
-    np.testing.assert_allclose(mixture, expected, atol=1e-6)
+def test_skip_segmented_conversation(tmp_path: Path, run_dir: Path) -> None:
+    """A segmented source triggers a warning and never enters either split or the mirror."""
+    _conversation(tmp_path, "first", "xy")
+    _conversation(tmp_path, "other", "uv")
+    folder = _conversation(tmp_path, "partial", "pq")
+    _save(folder / "meta.json", is_segment=True)
+    with pytest.warns(UserWarning, match="is_segment=true"):
+        report = prepare(tmp_path, run_dir, write_audio=True)
+    assert report["excluded"] == {"segmented conversation": 1}
+    manifest = json.loads((run_dir / "manifest.json").read_bytes())
+    assert {r["source_id"] for r in manifest["sources"]} == {"first", "other"}
+    assert not (tmp_path / "processed/partial").exists()
 
-    _, groups, _ = inventory(tmp_path)
-    parts = groups["joined"]
-    with pytest.raises(ValueError, match="incomplete"):
-        read_source(tmp_path, parts[:1], RATE)
-    parts[0]["segment_start_seconds"] += 0.01
-    with pytest.raises(ValueError, match="gap or overlap"):
-        read_source(tmp_path, parts, RATE)
+
+def test_reload_word_timings(tmp_path: Path, run_dir: Path) -> None:
+    """Map sorted word ranges back to input indices and detect edits outside sentence onsets."""
+    folder = _conversation(tmp_path, "one", "xy")
+    _conversation(tmp_path, "two", "zw")
+    transcript = folder / "speaker_a_transcript.json"
+    items = json.loads(transcript.read_bytes())["words"][::-1]
+    _save(transcript, words=items)
+    prepare(tmp_path, run_dir, write_audio=True)
+    timeline = json.loads((tmp_path / "processed/one/timeline.json").read_bytes())
+    first = timeline["sentences"][0]
+    words = read_words(tmp_path, timeline, first["speaker"])
+    indices = [w["index"] for w in words[first["start_word"] : first["stop_word"]]]
+    assert indices == [1, 0]
+    assert " ".join(items[i]["word"] for i in indices) == first["text"]
+    items[0]["end"] += 0.01
+    _save(transcript, words=items)
+    with pytest.raises(ValueError, match="Stale"):
+        prepare(tmp_path, run_dir)
+
+
+def test_documented_timeline(tmp_path: Path) -> None:
+    """Keep the published synthetic example in sync with sentence preparation and grouping."""
+    folder = _conversation(tmp_path, "example", "xy", 156000)
+    _save(folder / "meta.json", conversation_summary="Two friends agree on a change of plans.")
+    turns = {
+        "a": [("Yeah.", 1.01, 1.32), ("No.", 2.01, 2.06), ("No.", 2.06, 2.4)],
+        "b": [("Uh-huh.", 1.03, 1.42), ("Okay.", 2.8, 3.1)],
+    }
+    for speaker, entries in turns.items():
+        words = [dict(word=text, start=start, end=end, type="word") for text, start, end in entries]
+        text = " ".join(w["word"] for w in words)
+        _save(folder / f"speaker_{speaker}_transcript.json", words=words, text=text)
+    _, sources, _ = inventory(tmp_path)
+    timeline, stats = read_source(tmp_path, sources["example"], RATE)
+    path = Path(__file__).resolve().parents[2] / "docs/examples/open_yap/timeline.json"
+    example = json.loads(path.read_bytes())
+    # FLAC size and file timestamps depend on the local encoder and filesystem.
+    for speaker, track in timeline["tracks"].items():
+        for field in ("mtime_ns", "bytes"):
+            track[field] = example["tracks"][speaker][field]
+    assert timeline == example
+    assert stats["starts_per_frame"] == {"2": 2, "1": 1}
+    groups = list(sentence_groups(example))
+    assert [(start, stop) for start, stop, _ in groups] == [(8, 15), (15, 21), (21, 25)]
+    assert [" ".join(f"{s['speaker']}: {s['text']}" for s in group) for _, _, group in groups] == [
+        "A: Yeah. B: Uh-huh.",
+        "A: No. A: No.",
+        "B: Okay.",
+    ]
 
 
 def test_exclusions(tmp_path: Path, run_dir: Path) -> None:
-    """Keep unrelated sources and flag missing inputs, clock errors and unreliable words."""
+    """Keep unrelated sources and flag missing inputs, rate errors and unreliable words."""
     _conversation(tmp_path, "good", "xy")
     _conversation(tmp_path, "other", "zw")
-    for case in ("summary", "onset", "clock", "length", "text", "identity", "track"):
+    for case in ("summary", "onset", "rate", "length", "text", "identity", "track"):
         folder = _conversation(tmp_path, case, "pq")
         transcript = folder / "speaker_b_transcript.json"
         match case:
@@ -176,7 +203,7 @@ def test_exclusions(tmp_path: Path, run_dir: Path) -> None:
                 _save(folder / "meta.json", conversation_summary="")
             case "onset":
                 _save(transcript, words=[dict(word="Um,", type="filler", end=0.1)])
-            case "clock":
+            case "rate":
                 sf.write(folder / "speaker_b.flac", np.zeros(16000), 44100)
             case "length":
                 sf.write(folder / "speaker_b.flac", np.zeros(15999), RATE)
@@ -223,12 +250,12 @@ def test_connected_delivery_requires_review(tmp_path: Path, run_dir: Path) -> No
     """Propose a source-disjoint fallback and wait for acceptance before writing mixtures."""
     _conversation(tmp_path, "first", "xy")
     _conversation(tmp_path, "other", "yz")
-    with pytest.raises(ValueError, match="speaker overlap"):
+    with pytest.raises(ValueError, match="--allow-shared-speakers-across-splits"):
         prepare(tmp_path, run_dir, write_audio=True)
     run = json.loads((run_dir / "run.json").read_bytes())
     assert run["state"]["report"]["shared_speakers"] == 1
     assert not (tmp_path / "processed").exists()
-    prepare(tmp_path, run_dir, write_audio=True, allow_speaker_overlap=True)
+    prepare(tmp_path, run_dir, write_audio=True, allow_shared_speakers_across_splits=True)
     assert (tmp_path / "processed/first/mixture.wav").is_file()
 
 
@@ -250,8 +277,8 @@ def test_delivery_and_mirror_guards(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="WebDataset"):
         inventory(tmp_path)
     folder = _conversation(tmp_path, "one", "xy")
-    _, groups, _ = inventory(tmp_path)
-    timeline = read_source(tmp_path, groups["one"], RATE)
+    _, sources, _ = inventory(tmp_path)
+    timeline, _ = read_source(tmp_path, sources["one"], RATE)
     (tmp_path / "processed").symlink_to(folder.parent, target_is_directory=True)
     with pytest.raises(ValueError, match="unsafe"):
         materialize(tmp_path, timeline)

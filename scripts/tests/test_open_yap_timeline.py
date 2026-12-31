@@ -3,7 +3,7 @@
 import pytest
 
 from scripts.codec import HOP, SAMPLE_RATE
-from scripts.open_yap_timeline import align, timed_words
+from scripts.open_yap_timeline import align, alignment_stats, sentence_groups, timed_words
 
 
 def _word(text: str, start: float, end: float, kind: str = "word") -> dict:
@@ -14,14 +14,15 @@ def _word(text: str, start: float, end: float, kind: str = "word") -> dict:
 def _words(*items: dict) -> list[dict]:
     """Pass timed words through the delivery reader before splitting sentences."""
     text = " ".join(w["word"] for w in items)
-    return timed_words(dict(text=text, words=list(items)), 0, 615)
+    return timed_words(dict(text=text, words=list(items)), 615)
 
 
 def _check_coverage(timeline: dict) -> None:
     """Include the unlabeled prefix and count every source frame exactly once."""
     indices = list(range(timeline["leading_frames"]))
-    for sentence in timeline["sentences"]:
-        indices.extend(range(sentence["start_frame"], sentence["stop_frame"]))
+    for start, stop, group in sentence_groups(timeline):
+        assert all(s["start_frame"] == start for s in group)
+        indices.extend(range(start, stop))
     assert indices == list(range(timeline["num_frames"]))
 
 
@@ -33,35 +34,39 @@ def test_interruption() -> None:
     a[-1]["end"] = 605.643
     words = {"A": _words(*a, _word("Next.", 608.043, 614.434)), "B": _words(_word("Yeah.", 603.335, 604.001))}
     timeline = align(words, 615 * SAMPLE_RATE)
-    first, interruption, last = timeline["sentences"]
-    assert first["text"] == text
-    assert timeline["leading_frames"] == first["start_frame"] == 4500
-    assert first["stop_frame"] == interruption["start_frame"] == 4525
-    assert interruption["speaker"] == "B"
-    assert interruption["stop_frame"] == last["start_frame"] == 4560
+    first, interruption, last = sentence_groups(timeline)
+    assert first[2][0]["text"] == text
+    assert timeline["leading_frames"] == first[0] == 4500
+    start, stop, labels = interruption
+    assert first[1] == start == 4525
+    assert labels[0]["speaker"] == "B"
+    assert stop == last[0] == 4560
     for second in (603.6, 605.1, 607.9):
         frame = int(second * SAMPLE_RATE / HOP)
-        assert interruption["start_frame"] <= frame < interruption["stop_frame"]
-    assert last["stop_frame"] == 4613
+        assert start <= frame < stop
+    assert last[1] == 4613
     assert timeline["padding_samples"] == 1600
     _check_coverage(timeline)
 
 
-def test_coincident_starts_keep_both_texts_and_stops() -> None:
-    """Ties go forward, then order by exact time, speaker and original index within that speaker."""
+def test_coincident_starts_share_one_interval() -> None:
+    """Keep all labels ordered by exact time, speaker and input order. Snap half-frames forward."""
     words = {
         "B": _words(_word("Earlier.", 0.2, 0.21), _word("Same.", 0.22, 0.23)),
         "A": _words(_word("Last.", 0.6, 0.7), _word("One.", 0.22, 0.23), _word("Two.", 0.22, 0.25)),
     }
     timeline = align(words, 6 * HOP)
-    assert timeline["collisions"] == 3
+    stats = alignment_stats(words, timeline)
+    assert stats["collisions"] == 3
+    assert stats["starts_per_frame"] == {"4": 1, "1": 1}
     assert [w["index"] for w in words["A"]] == [1, 2, 0]
-    assert [(s["text"], s["start_frame"], s["stop_frame"]) for s in timeline["sentences"]] == [
-        ("Earlier.", 2, 2),
-        ("One.", 2, 2),
-        ("Two.", 2, 2),
-        ("Same.", 2, 5),
-        ("Last.", 5, 6),
+    groups = list(sentence_groups(timeline))
+    assert [(start, stop) for start, stop, _ in groups] == [(2, 5), (5, 6)]
+    assert [(s["speaker"], s["text"]) for s in groups[0][2]] == [
+        ("B", "Earlier."),
+        ("A", "One."),
+        ("A", "Two."),
+        ("B", "Same."),
     ]
     assert timeline["padding_samples"] == 0
     _check_coverage(timeline)
@@ -77,7 +82,8 @@ def test_sentence_offsets_and_fillers() -> None:
         _word("Really?", 0.9, 1),
     )
     timeline = align({"A": words, "B": []}, SAMPLE_RATE)
-    assert timeline["punctuated_words"] == 3
+    stats = alignment_stats({"A": words, "B": []}, timeline)
+    assert stats["punctuated_words"] == 3
     assert [(s["text"], s["start_word"], s["stop_word"]) for s in timeline["sentences"]] == [
         ("Um, Dr. Smith didn't.", 0, 4),
         ("Really?", 4, 5),
@@ -88,7 +94,8 @@ def test_inside_word_boundaries() -> None:
     """Keep placeholder punctuation intact and flag a split inside ordinary text."""
     words = _words(_word("[FIRST_NAME_1].", 0, 0.1), _word("Now?", 0.3, 0.5))
     timeline = align({"A": words, "B": []}, SAMPLE_RATE)
-    assert timeline["placeholders"] == 1
+    stats = alignment_stats({"A": words, "B": []}, timeline)
+    assert stats["placeholders"] == 1
     assert [s["text"] for s in timeline["sentences"]] == ["[FIRST_NAME_1].", "Now?"]
     ambiguous = _words(_word("Yes?No.", 0, 0.1), _word("Thanks.", 0.3, 0.5))
     with pytest.raises(ValueError, match="inside a word"):

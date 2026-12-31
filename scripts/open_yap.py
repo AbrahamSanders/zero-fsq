@@ -2,7 +2,7 @@
 
 import json
 import math
-from collections import defaultdict
+import warnings
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,10 +11,10 @@ import soundfile as sf
 import soxr
 
 from scripts.codec import SAMPLE_RATE
-from scripts.open_yap_timeline import align, timed_words
+from scripts.open_yap_timeline import align, alignment_stats, timed_words
 from scripts.records import fingerprint
 
-SCHEMA = 1
+SCHEMA = 2
 SPLITTER = "syntok==1.4.4"
 
 
@@ -31,8 +31,8 @@ def _read(path: Path) -> dict:
     return obj
 
 
-def inventory(data: Path) -> tuple[dict, dict[str, list[dict]], list[dict]]:
-    """Group folders by source before assessing eligibility, including multi-part deliveries."""
+def inventory(data: Path) -> tuple[dict, dict[str, dict], list[dict]]:
+    """Read the delivery manifest and record exclusions before splitting whole conversations."""
     root = data / "conversations"
     if not (root / "manifest.json").is_file():
         raise ValueError(
@@ -49,38 +49,23 @@ def inventory(data: Path) -> tuple[dict, dict[str, list[dict]], list[dict]]:
     if set(ids) != {p.name for p in root.iterdir() if p.is_dir()}:
         raise ValueError("Conversation directories differ from manifest")
 
-    groups = defaultdict(list)
+    sources = {}
     excluded = []
     for name in sorted(ids):
         try:
             meta = _read(root / name / "meta.json")
             if meta.get("conversation_id") != name:
                 raise ValueError("conversation ID mismatch")
-            source = meta.get("source_conversation_id")
-            if bool(source) != meta.get("is_segment") or (source and not isinstance(source, str)):
+            if meta.get("is_segment") is True:
+                warnings.warn(f"Skipping {name} because is_segment=true", stacklevel=2)
+                excluded.append(dict(source_id=name, reason="segmented conversation"))
+                continue
+            if meta.get("is_segment") is not False or meta.get("source_conversation_id"):
                 raise ValueError("inconsistent source ID")
-            groups[source or name].append(meta)
+            sources[name] = meta
         except ValueError as exc:
-            excluded.append(dict(conversations=[name], reason=str(exc)))
-    return manifest, dict(groups), excluded
-
-
-def _check_parts(parts: list[dict]) -> None:
-    """Require a complete, ordered source with one unchanged speaker mapping and summary."""
-    if parts[0]["is_segment"] or len(parts) > 1:
-        indices = [p["segment_index"] for p in parts]
-        if indices not in (list(range(len(parts))), list(range(1, len(parts) + 1))):
-            raise ValueError("incomplete or duplicate source segments")
-        if any(p["segment_count"] != len(parts) for p in parts):
-            raise ValueError("incomplete source segments")
-    for part in parts:
-        for field in ("speaker_a_id", "speaker_b_id", "conversation_summary"):
-            if not isinstance(part.get(field), str) or not part[field].strip():
-                raise ValueError(f"missing {field}")
-            if part[field] != parts[0][field]:
-                raise ValueError(f"inconsistent {field}")
-        if part["speaker_a_id"] == part["speaker_b_id"]:
-            raise ValueError("identical speakers")
+            excluded.append(dict(source_id=name, reason=str(exc)))
+    return manifest, sources, excluded
 
 
 def _matches_duration(seconds: float, rate: int, samples: int) -> bool:
@@ -112,79 +97,81 @@ def _track(folder: Path, label: str, speaker_id: str, rate: int) -> dict:
     )
 
 
-def read_source(data: Path, parts: list[dict], rate: int) -> dict:
-    """Build a versioned timeline from metadata and headers only. Reject unreliable sources."""
-    parts = sorted(parts, key=lambda p: p.get("segment_index") or 0)
-    _check_parts(parts)
-    first = parts[0]
-    speakers = {"A": first["speaker_a_id"], "B": first["speaker_b_id"]}
-    words = {"A": [], "B": []}
-    tracks = []
-    samples = 0
+def read_words(data: Path, timeline: dict, speaker: str) -> list[dict]:
+    """Recover a speaker's chronological word list for diagnostics or enrollment selection.
 
-    # Join adjacent parts on the original sample clock, prior to resampling or snapping.
-    for part in parts:
-        name = part["conversation_id"]
-        folder = data / "conversations" / name
-        pair = {label: _track(folder, label, speaker, rate) for label, speaker in speakers.items()}
-        length = pair["A"]["samples"]
-        if pair["B"]["samples"] != length or not _matches_duration(part["duration_seconds"], rate, length):
-            raise ValueError("track length mismatch")
-        if part["is_segment"]:
-            start, end = part["segment_start_seconds"], part["segment_end_seconds"]
-            if round(start * rate) != samples or round(end * rate) != samples + length:
-                raise ValueError("gap or overlap between source segments")
+    Slice by [start_word, stop_word) from a sentence. Each word's index addresses
+    the original transcript even if its records arrived out of order.
+    """
+    track = timeline["tracks"][speaker]
+    folder = data / "conversations" / timeline["source_id"]
+    transcript = _read(folder / f"speaker_{speaker.lower()}_transcript.json")
+    if transcript["conversation_id"] != folder.name or transcript["speaker_index"] != speaker.lower():
+        raise ValueError("transcript identity mismatch")
+    duration = track["samples"] / timeline["source_rate"]
+    return timed_words(transcript, duration)
 
-        for label, track in pair.items():
-            transcript = _read(folder / f"speaker_{label.lower()}_transcript.json")
-            if transcript["conversation_id"] != name or transcript["speaker_index"] != label.lower():
-                raise ValueError("transcript identity mismatch")
-            items = timed_words(transcript, samples / rate, length / rate)
-            track.update(start_word=len(words[label]), stop_word=len(words[label]) + len(items))
-            words[label].extend(items)
-        tracks.append(dict(conversation_id=name, start_sample=samples, tracks=pair))
-        samples += length
 
-    # libsoxr rounds the complete output length to the nearest sample, ties forward.
-    valid_samples = (2 * samples * SAMPLE_RATE + rate) // (2 * rate)
-    timeline = align(words, valid_samples)
-    timeline.update(
+def read_source(data: Path, meta: dict, rate: int) -> tuple[dict, dict]:
+    """Build one sentence timeline and its separate audit statistics from metadata and FLAC headers."""
+    for field in ("speaker_a_id", "speaker_b_id", "conversation_summary"):
+        if not isinstance(meta.get(field), str) or not meta[field].strip():
+            raise ValueError(f"missing {field}")
+    if meta["speaker_a_id"] == meta["speaker_b_id"]:
+        raise ValueError("identical speakers")
+
+    # Assume synchronized recordings and require equal sample rates and counts.
+    name = meta["conversation_id"]
+    folder = data / "conversations" / name
+    speakers = {"A": meta["speaker_a_id"], "B": meta["speaker_b_id"]}
+    tracks = {label: _track(folder, label, speaker, rate) for label, speaker in speakers.items()}
+    samples = tracks["A"]["samples"]
+    if tracks["B"]["samples"] != samples or not _matches_duration(meta["duration_seconds"], rate, samples):
+        raise ValueError("track length mismatch")
+
+    timeline = dict(
         schema=SCHEMA,
         splitter=SPLITTER,
-        source_id=first.get("source_conversation_id") or first["conversation_id"],
+        source_id=name,
         speakers=speakers,
-        conversation_summary=first["conversation_summary"],
+        conversation_summary=meta["conversation_summary"],
         source_rate=rate,
-        parts=tracks,
-        words=words,
+        tracks=tracks,
         mixture="mixture.wav",
     )
-    return timeline
+    words = {label: read_words(data, timeline, label) for label in speakers}
+    # libsoxr rounds the complete output length to the nearest sample, ties forward.
+    valid_samples = (2 * samples * SAMPLE_RATE + rate) // (2 * rate)
+    alignment = align(words, valid_samples)
+    timeline.update(alignment)
+    stats = alignment_stats(words, timeline)
+    stats["words_id"] = fingerprint(words)
+    return timeline, stats
 
 
 def _mix(data: Path, timeline: dict, path: Path) -> None:
     """Average paired float32 samples and resample continuously, flushing only at source end."""
     rate = timeline["source_rate"]
     stream = soxr.ResampleStream(rate, SAMPLE_RATE, 1, quality="HQ")
-    parts = timeline["parts"]
-    with sf.SoundFile(path, "w", SAMPLE_RATE, 1, subtype="FLOAT") as output:
-        for i, part in enumerate(parts):
-            a, b = (part["tracks"][label] for label in ("A", "B"))
-            with sf.SoundFile(data / a["path"]) as left, sf.SoundFile(data / b["path"]) as right:
-                remaining = a["samples"]
-                while remaining:
-                    count = min(remaining, rate * 10)
-                    x = left.read(count, dtype="float32")
-                    y = right.read(count, dtype="float32")
-                    if len(x) != count or len(y) != count:
-                        raise ValueError("short FLAC read")
-                    remaining -= count
-                    mixture = (x + y) * 0.5
-                    final = i == len(parts) - 1 and remaining == 0
-                    chunk = stream.resample_chunk(mixture, last=final)
-                    if not np.isfinite(chunk).all():
-                        raise ValueError("nonfinite mixture")
-                    output.write(chunk)
+    a, b = timeline["tracks"]["A"], timeline["tracks"]["B"]
+    with (
+        sf.SoundFile(data / a["path"]) as left,
+        sf.SoundFile(data / b["path"]) as right,
+        sf.SoundFile(path, "w", SAMPLE_RATE, 1, subtype="FLOAT") as output,
+    ):
+        remaining = a["samples"]
+        while remaining:
+            count = min(remaining, rate * 10)
+            x = left.read(count, dtype="float32")
+            y = right.read(count, dtype="float32")
+            if len(x) != count or len(y) != count:
+                raise ValueError("short FLAC read")
+            remaining -= count
+            mixture = (x + y) * 0.5
+            chunk = stream.resample_chunk(mixture, last=remaining == 0)
+            if not np.isfinite(chunk).all():
+                raise ValueError("nonfinite mixture")
+            output.write(chunk)
         if output.tell() != timeline["valid_samples"]:
             raise ValueError("resampled length mismatch")
 
@@ -192,7 +179,7 @@ def _mix(data: Path, timeline: dict, path: Path) -> None:
 def materialize(data: Path, timeline: dict) -> Path:
     """Publish one complete source in the processed mirror and refuse stale outputs."""
     mirror = data / "processed"
-    name = timeline["parts"][0]["conversation_id"]
+    name = timeline["source_id"]
     target = mirror / name
     if mirror.is_symlink() or target.is_symlink() or target.parent != mirror or name in (".", ".."):
         raise ValueError("unsafe processed path")
