@@ -10,7 +10,7 @@
 
 **Source of truth** — [zfsq_training_free_sq_spec.md](../specs/zfsq_training_free_sq_spec.md) defines the methodology and experiments. This plan fills in implementation details. Discuss any spec change with the user and obtain approval before editing it.
 
-Relative links assume the `zero-fsq` layout. The specification’s SHA-256 is `93e0205160f0b8063030ef1d0a1f7f3df0c862e182d2934d93b7325ae4f6643b`.
+Relative links assume the `zero-fsq` layout. The specification’s SHA-256 is `b9aa2bc69a495dfe91e23796a0534db91867109a010db93ad235f963c2da3ff7`.
 
 ## Stage ledger
 
@@ -287,11 +287,11 @@ The pilot databases passed SQLite integrity and foreign key checks. All 15,624 m
 4. **Sentences.** Inspect punctuation coverage. Use a pinned splitter per speaker and retain fillers. Store each sentence's speaker, text, word range, original onset and snapped start. Load word timings separately from the source transcript for diagnostics.
 5. **Shared starts.** Sort by original onset, then speaker and transcript order. Round each onset **once** to the nearest frame, with ties forward. Each distinct start defines one half-open interval ending at the next distinct start or the source end. Count collisions, retain every label and preserve the leading offset and stable source frame indices for S05.
 
-**Acceptance.** Reproduce the §4 interruption with A’s tail and silence in B’s interval. Test simultaneous and near-simultaneous starts, both orders of A and B, repeated labels for one speaker, unsorted records, missing timestamps, recurring speakers and final padding. Verify that each group preserves the original sentence order, the prefix and intervals cover every source frame exactly once, and the splits share no sources. Recover the original words from saved sentence ranges.
+**Acceptance.** Reproduce the §4 interruption with A’s tail and silence in B’s interval. Test simultaneous and near-simultaneous starts, both orders of A and B, repeated labels for one speaker, unsorted records, missing timestamps, recurring speakers and final padding. Verify that sentences sharing a frame stay in onset order, the prefix and intervals cover every source frame exactly once, and the splits share no sources. Recover the original words from saved sentence ranges.
 
 **Implementation notes** — 2026-12-30. The first audits from `df2b7b2` used schema 1. Their run keys were `e3d0987add83` (seed 0, `runs/s04/verified`) and `5ece110afc6f` (seed 2, `runs/s04/proposal`). The original CPU suite passed 68 tests. The wheel in `runs/s04/wheel-uxg3pB/` retained PyTorch as the only unconditional dependency.
 
-2026-12-31. Revised `877676d` and §4 after review. The [reader and mixer](../../scripts/open_yap.py), [sentence alignment](../../scripts/open_yap_timeline.py) and [audit command](../../scripts/prepare_open_yap.py) now produce schema 2. The [guide](../experiments.md#prepare-open-yap-conversations) covers the checks, [synthetic timeline](../examples/open_yap/timeline.json) and restart procedure. S04 provides ordered sentence records and shared frame intervals. S05 serializes the groups. R02 freezes the reviewed inputs and materializes the full dataset.
+2026-12-31. Revised `877676d` and §4 after review. The [reader and mixer](../../scripts/open_yap.py), [sentence alignment](../../scripts/open_yap_timeline.py) and [audit command](../../scripts/prepare_open_yap.py) now produce schema 2. The [guide](../experiments.md#prepare-open-yap-conversations) covers the checks, [synthetic timeline](../examples/open_yap/timeline.json) and restart procedure. S04 aligns sentences to frames. S05 interleaves the labeled text and audio. R02 freezes the reviewed inputs and materializes the full dataset.
 
 Audited delivery v2.0, transcript schema 1.1, on Local with one CPU thread and CUDA hidden. Both commands read metadata and FLAC headers only. The delivery fingerprint starts with `3429927f6794`. All 1,602 conversations were complete recordings. One empty summary excluded its source. The remaining 1,601 sources included 239 speakers, 190 of them recurring, in 32 connected components.
 
@@ -311,7 +311,7 @@ The new audits reproduced all source assignments, per-source counts and exclusio
 
 **Review settlements** — Syntok initially placed boundaries inside 82 conversations’ timed words. Equal-length stand-ins for 500 numbered placeholders during splitting preserved all original text and offsets and resolved these exclusions. Of 9,941,710 timed words including 52,158 fillers, 1,442,024 (14.50%) had terminal punctuation.
 
-The 1,439,088 sentences begin at 1,414,555 distinct frame boundaries across 26,966,647 frames. Exactly 24,499 boundaries have two starts and 17 have three. These account for 24,533 additional sentences sharing an audio segment. Keep the 402 same-speaker cases for R02 inspection. A transcript check found that 400 begin with a single-word sentence and 136 have overlapping timestamps for successive words from that speaker. Check the recordings before attributing these to transcription errors.
+The 1,439,088 sentences begin at 1,414,555 distinct frame boundaries across 26,966,647 frames. A single sentence starts at 1,390,039 of those boundaries (98.27%). Two sentences start at 24,499 boundaries and three at 17. Keep the 402 same-speaker cases for R02 inspection. A transcript check found that 400 begin with a single-word sentence and 136 have overlapping timestamps for successive words from that speaker. Check the recordings before attributing these to transcription errors.
 
 Use seed 2 as the R02 proposal. Its validation duration is 5.0008% of eligible audio, and it allows 100 distinct R07 summaries. Seed 0 also meets the duration target and would require summary reuse. Neither split is frozen.
 
@@ -319,7 +319,7 @@ Use seed 2 as the R02 proposal. Its validation duration is 5.0008% of eligible a
 
 **Requires** S02, S04  ·  **Spec** §3 “Vocabulary & LM Head Extension” and §4 prompts and windowing
 
-Share the offline example format, tokenizer manifest and collator across arms. Use S04's [`sentence_groups()`](../../scripts/open_yap_timeline.py) before windowing. For each distinct starting frame, serialize the ordered labeled sentences separated by spaces, followed by one `<|begin_audio|>`, the group's mixed frames and one `<|end_audio|>`. Keep every label, including repeated labels from the same speaker. Sentences starting on different frames retain separate audio segments even when speech overlaps.
+Share the offline example format, tokenizer manifest and collator across arms. Before windowing, use S04's [`sentence_groups()`](../../scripts/open_yap_timeline.py) to pair each labeled sentence with its audio segment. If several sentences start at the same frame, write them in onset order, separated by spaces, before the shared `<|begin_audio|>` marker. Keep every speaker label, even when the speaker repeats. Sentences starting on different frames retain separate audio segments even when speech overlaps.
 
 1. **Tokenizer.** Load S01’s fast Base tokenizer without a chat template. Regenerate the manifest per model size and check IDs against its config. Register `<|begin_audio|>`, `<|audio|>`, `<|end_audio|>`, `<|enrollment|>`, `<|summary|>` and `<|end_header|>` as atomic special tokens. Fix whitespace and speaker labels. Protect controls from literal transcript content.
 2. **Vocabulary.** Record exact IDs, text validity mask, padding ID, original rows, holes and spare IDs repurposed as controls. Set `N_text` to the exclusive upper bound covering original rows and added controls. Append 1,600 contiguous acoustic rows for M1, 16,128 for M2 and none for M3. Round total rows up to a multiple of 128. Save the mapping from local indices to global rows. Keep acoustic IDs internal and mask unused, padding and alignment rows throughout.
@@ -333,7 +333,7 @@ Share the offline example format, tokenizer manifest and collator across arms. U
 
 | Boundary | What to keep |
 | --- | --- |
-| Group starts in the window | All labels and sentences in the group, followed by one begin marker. |
+| Audio segment starts in the window | The labeled sentence and any others sharing its start, followed by one begin marker. |
 | Window starts mid-segment | Only the in-window audio tail and its natural end marker if reached. Omit earlier text. |
 | Window ends mid-segment | Stop at the last included frame. Never extend the cut or invent a stop. |
 | Natural end coincides with the cut | Keep the end marker. |
@@ -342,7 +342,7 @@ Share the offline example format, tokenizer manifest and collator across arms. U
 
 - Round-trip tokenizer, offsets and shards. Verify exact text, controls, payload alignment, enrollment mapping and disjoint enrollment windows.
 - For 8,100 frames, expect only `[0, 4500)` and `[3600, 8100)`, with 900 shared frame IDs and unchanged summary. Test a shorter tail that adds targets.
-- Serialize the [synthetic timeline](../examples/open_yap/timeline.json). Expect `B: Yeah. A: Uh-huh.` with seven frames, then `A: No. A: No.` with six. Verify one begin and one end per complete group, no empty segment between labels and no repeated frames. Test both A starting before B and B starting before A within a frame. Also test an exact tie and a triple.
+- Serialize the [synthetic timeline](../examples/open_yap/timeline.json). Expect `B: Yeah. A: Uh-huh.` with seven frames, then `A: No. A: No.` with six. Verify one begin marker and one end marker per complete audio segment, no empty segment between labels and no repeated frames. Test both A starting before B and B starting before A within a frame. Also test an exact tie and a triple.
 - Cover a spare ID, a short source, an over-budget example, and cuts inside and between segments. A cut at a shared start keeps all labels together. Only genuine end markers survive. Speaker names in summaries or dialogue must never shift supervision.
 
 **Record** — [Pending](#stage-record).

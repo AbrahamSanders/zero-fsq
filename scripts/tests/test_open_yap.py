@@ -161,12 +161,12 @@ def test_reload_word_timings(tmp_path: Path, run_dir: Path) -> None:
 
 
 def test_documented_timeline(tmp_path: Path) -> None:
-    """Keep the published synthetic example in sync with sentence preparation and grouping."""
+    """Check that B's earlier onset puts B first even though both sentences start at frame 8."""
     folder = _conversation(tmp_path, "example", "xy", 156000)
     _save(folder / "meta.json", conversation_summary="Two friends agree on a change of plans.")
     turns = {
-        "a": [("Yeah.", 1.01, 1.32), ("No.", 2.01, 2.06), ("No.", 2.06, 2.4)],
-        "b": [("Uh-huh.", 1.03, 1.42), ("Okay.", 2.8, 3.1)],
+        "a": [("Uh-huh.", 1.03, 1.493), ("No.", 2.01, 2.436), ("No.", 2.06, 2.493)],
+        "b": [("Yeah.", 1.01, 1.562), ("Okay.", 2.8, 3.1)],
     }
     for speaker, entries in turns.items():
         words = [dict(word=text, start=start, end=end, type="word") for text, start, end in entries]
@@ -185,7 +185,7 @@ def test_documented_timeline(tmp_path: Path) -> None:
     groups = list(sentence_groups(example))
     assert [(start, stop) for start, stop, _ in groups] == [(8, 15), (15, 21), (21, 25)]
     assert [" ".join(f"{s['speaker']}: {s['text']}" for s in group) for _, _, group in groups] == [
-        "A: Yeah. B: Uh-huh.",
+        "B: Yeah. A: Uh-huh.",
         "A: No. A: No.",
         "B: Okay.",
     ]

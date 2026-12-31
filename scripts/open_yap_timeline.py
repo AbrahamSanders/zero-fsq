@@ -116,7 +116,7 @@ def align(words: dict[str, list[dict]], valid_samples: int) -> dict:
 def sentence_groups(timeline: dict) -> Iterator[tuple[int, int, list[dict]]]:
     """Yield (start, stop, sentences) for each half-open audio interval in serialization order.
 
-    S05 writes every label and text in the group before one shared audio segment.
+    S05 writes all labeled sentences that start at this frame before the audio.
     Frames before the first start remain unlabeled context.
     """
     sentences = timeline["sentences"]

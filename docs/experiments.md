@@ -397,16 +397,17 @@ covers `[0, leading_frames)`. Round each sentence onset once to the nearest
 3,200-sample boundary, with ties forward. For each distinct start,
 [`sentence_groups()`](../scripts/open_yap_timeline.py) yields the start,
 exclusive stop and ordered sentences. The stop is the next distinct start
-or `num_frames`. S05 writes all the labels and texts in the group before one
-audio segment, following the [serialization rule](specs/zfsq_training_free_sq_spec.md#audio-language-modeling-evaluation).
+or `num_frames`. S05 writes the labeled text before each audio segment,
+following the [serialization rule](specs/zfsq_training_free_sq_spec.md#audio-language-modeling-evaluation).
 
-In the [synthetic example](examples/open_yap/timeline.json), the first two
-sentences begin at 1.010 s and 1.030 s. Both round to frame 8.
+In the [synthetic example](examples/open_yap/timeline.json), B starts at
+1.010 s and A at 1.030 s. Both round to frame 8, so they share one audio
+segment. B's label comes first because B started speaking first.
 
-| Frames | Text before the shared audio |
+| Frames | Text before the audio segment |
 | --- | --- |
 | [0, 8) | Unlabeled context |
-| [8, 15) | `A: Yeah. B: Uh-huh.` |
+| [8, 15) | `B: Yeah. A: Uh-huh.` |
 | [15, 21) | `A: No. A: No.` |
 | [21, 25) | `B: Okay.` |
 
