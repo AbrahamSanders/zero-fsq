@@ -342,7 +342,15 @@ The original linear clamp corresponds to $r=1$. Include the matched comparison a
 
 ### Audio Language Modeling Evaluation
 
-We will train an audio language model using Qwen3 and VibeVoice-AcousticTokenizer on a streaming conversation generation task using the [Open Yap 1K](https://huggingface.co/datasets/TheAgenticDataCompany/open-yap-1k) dataset. The model will receive two speaker enrollments (short voice samples) and a short conversation summary. It will generate the subsequent conversation text and audio in an interleaved, streaming manner.
+We will train an audio language model for streaming conversation generation using Qwen3, VibeVoice-AcousticTokenizer and the [Open Yap 1K](https://huggingface.co/datasets/TheAgenticDataCompany/open-yap-1k) dataset. The model receives two speaker enrollments (short voice samples) and a short conversation summary. It predicts interleaved conversation text and audio.
+
+#### Open Yap data use
+
+The authors confirmed in writing that using same-speaker enrollments for teacher-forced training of a general conversation model is consistent with the [Open Yap agreement](https://theagenticdatacompany.com/open-yap-1k/license). Each enrollment matches the speaker whose contributions appear under the corresponding label. During training we compute loss against the recorded continuation and backpropagate. At validation checkpoints we measure teacher-forced losses. Neither step generates audio.
+
+Never use Open Yap recordings as voice prompts or prior spoken context when generating audio. This applies to evaluation, demos and generation with a released model. Obtain the authors’ written consent before publishing any Open Yap audio, including clips reconstructed through the codec.
+
+#### Conversation format
 
 The following example abbreviates each run of acoustic frames as `[audio]`. Each frame in the run occupies one `<|audio|>` position. Line breaks are for readability.
 
@@ -355,9 +363,7 @@ A: How are you?<|begin_audio|>[audio]<|end_audio|>
 B: Good!<|begin_audio|>[audio]<|end_audio|>
 ```
 
-Open Yap 1K provides word-level timestamped transcripts for each speaker, along with isolated long-form speaker tracks of identical duration and sampling rate. For this task we'll combine the tracks into a single mono track and interleave text and audio at sentence boundaries. During training each enrollment identifies the same speaker whose contributions appear under the corresponding label in the conversation.
-
-*Data-use assumption.* For planning purposes, we assume the [Open Yap agreement](https://theagenticdatacompany.com/open-yap-1k/license) permits this same-speaker pairing during teacher-forced training. Confirmation from the authors is pending. Evaluation uses separately authorized enrollment voices.
+Open Yap 1K provides word-level timestamped transcripts for each speaker, along with isolated long-form speaker tracks of identical duration and sampling rate. For this task we'll combine the tracks into a single mono track and interleave text and audio at sentence boundaries.
 
 Sentence starts determine the audio boundaries.
 
@@ -420,7 +426,7 @@ Split by source conversation before windowing. Build the interleaved stream over
 
 **Inference procedure**
 
-1. Supply the voice enrollments and summary ending with `<|end_header|>`.
+1. Pair two authorized voice enrollments from another corpus with a held-out Open Yap text summary. End the prompt with `<|end_header|>` and generate the conversation from scratch.
 2. Generate continuously until at least five minutes of audio have been produced (2,250 acoustic frames at 7.5 Hz). Count only generated acoustic frames toward this target. Finish the current audio segment and stop at its `<|end_audio|>` marker before generating another sentence.
 3. During generation, continuously decode each acoustic frame through `VibeVoice-AcousticTokenizer` using its *streaming cache*. Preserve the cache across intervening text and append each frame's decoded waveform (3,200 samples at 24 kHz, about 0.133 seconds) in order.
 4. Concatenate the waveform segments to form the complete recording, without overlap-add or crossfading.

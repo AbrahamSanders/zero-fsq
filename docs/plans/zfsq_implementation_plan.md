@@ -6,11 +6,11 @@
 | --- | --- | --- | --- | --- | --- |
 | 2026-12-31 | 4/16 complete | 0/8 complete | 0/3 complete | R01 | S05 |
 
-**Inputs to confirm for main runs** — Same-speaker pairing status, a separately authorized voice pool for generation, and the EmpireAI Beta account and allocation. Fixture development can proceed. Local has tested the public 0.6B Base checkpoint and its tokenizer.
+**Inputs to confirm for main runs** — Select an external dataset authorized for voice prompting in [R07](#r07-generate-the-paired-evaluation-recordings) and confirm the EmpireAI Beta account and allocation. Local has tested the public 0.6B Base checkpoint and its tokenizer.
 
 **Source of truth** — [zfsq_training_free_sq_spec.md](../specs/zfsq_training_free_sq_spec.md) defines the methodology and experiments. This plan fills in implementation details. Discuss any spec change with the user and obtain approval before editing it.
 
-Relative links assume the `zero-fsq` layout. The specification’s SHA-256 is `b9aa2bc69a495dfe91e23796a0534db91867109a010db93ad235f963c2da3ff7`.
+Relative links assume the `zero-fsq` layout. The specification’s SHA-256 is `7b7686b1457376230513e50e35d3ff2f818a128bab49cc95787f20a22ea819cd`.
 
 ## Stage ledger
 
@@ -324,7 +324,7 @@ Share the offline example format, tokenizer manifest and collator across arms. B
 1. **Tokenizer.** Load S01’s fast Base tokenizer without a chat template. Regenerate the manifest per model size and check IDs against its config. Register `<|begin_audio|>`, `<|audio|>`, `<|end_audio|>`, `<|enrollment|>`, `<|summary|>` and `<|end_header|>` as atomic special tokens. Fix whitespace and speaker labels. Protect controls from literal transcript content.
 2. **Vocabulary.** Record exact IDs, text validity mask, padding ID, original rows, holes and spare IDs repurposed as controls. Set `N_text` to the exclusive upper bound covering original rows and added controls. Append 1,600 contiguous acoustic rows for M1, 16,128 for M2 and none for M3. Round total rows up to a multiple of 128. Save the mapping from local indices to global rows. Keep acoustic IDs internal and mask unused, padding and alignment rows throughout.
 3. **Windows.** Encode each mixture once on S04’s timeline. In both splits, take body frames `[s, min(s + 4500, N))` for source length N. Start at s=0 and advance by 3,600 frames until a window reaches N. This gives 10 minutes with 2 minutes (900 frames) of overlap. Keep a shorter final window only if it adds targets. Never pack windows together.
-4. **Enrollment.** Under §4’s teacher-forcing assumption, deterministically select two isolated same-speaker enrollments within the split and outside the target window. The proposed length is 10 s of speech-rich audio per voice. Encode each separately. Keep both out of the target and log offsets, exclusions and unusable examples.
+4. **Enrollment.** For each teacher-forced example, deterministically select an isolated Open Yap clip from speaker A and another from speaker B. Stay within the split and outside the target window. The proposed length is 10 s of speech-rich audio per voice. Encode each separately. Keep both out of the target and log offsets, exclusions and unusable examples.
 5. **Prefix.** Prepend enrollment A, enrollment B, the unchanged source summary and `<|end_header|>`, in order. During serialization, use sentence metadata to set `first_supervised_index` to the first token of the first body speaker label (A or B). Never search by literal ID or string. Windows without a body label have zero supervised targets. Log them and exclude them from loss.
 6. **Storage.** Save token IDs, valid length, header end, supervision start, source frame bounds, frame positions and aligned payload references. Store continuous frames once, M1 indices as uint8 and later M2 indices as uint16 or wider. Promote indices to long in PyTorch. Share window IDs across arms. Keep conditioning audio visible to attention and exclude padding from attention and supervision.
 7. **Context.** Measure full sequence lengths, including enrollments, summary, text and controls. Report the distribution, maximum and overflows to S16. Preserve windows and aligned labels when budgeting context.
@@ -474,6 +474,8 @@ Consolidate any shards and export separate deployment bundles without altering t
 
 Use one cached PyTorch/Transformers loop for paired BF16 generation at B=1 and 16. Support single-position cached inputs and full next-token logits.
 
+Follow the [Open Yap data-use rules](../specs/zfsq_training_free_sq_spec.md#open-yap-data-use) for every generation run, including tests and demos. Check prompt sources before prefill.
+
 1. **Prefill.** Left-pad each complete prompt (both enrollments, summary and `<|end_header|>`). Align payloads and mask padding. Compute `position_ids` as `attention_mask.long().cumsum(-1) - 1` with pad entries set to zero. Start each codec decoder with an empty cache after prefill.
 2. **Batch state.** Advance each active sequence one position from its true prefix length, independently of the physical KV slot. Track mode, KV state, random stream, frame count and codec cache per sequence. Preserve the batch dimension at B=1. Mask finished slots in place without refilling.
 3. **Text.** Sample valid tokens with temperature and top-p. Begin-audio enters audio mode. Configure categorical audio sampling separately.
@@ -483,6 +485,7 @@ Use one cached PyTorch/Transformers loop for paired BF16 generation at B=1 and 1
 
 **Acceptance.**
 
+- Use synthetic fixtures to verify that an Open Yap text summary with authorized external enrollments passes. Reject prompts marked as using Open Yap audio for either enrollment or as prior spoken context.
 - Use scripted logits to test immediate stop, repeated switches, unequal prompt lengths and staggered finishes at and above 2,250 frames. Verify one LM position per frame, exact sample counts, no extra decoder steps, no extra sentence, no cross-sequence leakage and no output after completion.
 - Test seeded text and acoustic sampling independently, including top-p filtering and greedy tie handling. Each prompt’s first real token starts at position zero. Match left-padded batched and cached predictions to individual unpadded full-prefix predictions.
 - Check context capacity for prompt, text, 2,250 frames and the final segment. S16 tests both real batch sizes.
@@ -597,9 +600,9 @@ Use the [S03 sweep](#s03-build-the-reconstruction-sweep) to sample the full stud
 
 ### R02 Freeze the main conversation data
 
-**Requires** S05  ·  **Spec** §4 data-use assumption  ·  [Open Yap agreement](https://theagenticdatacompany.com/open-yap-1k/license)
+**Requires** S05  ·  **Spec** [§4 Open Yap data use](../specs/zfsq_training_free_sq_spec.md#open-yap-data-use)
 
-Record the full delivery revision and any clarification on same-speaker teacher forcing. The plan assumes pairing is permitted. Check before applying it to the main data. If unresolved, record the dependency and continue independent stages. Free generation requires separately authorized voices.
+The authors confirmed same-speaker enrollment for teacher-forced training. Record the full delivery revision and use S05 windows for training and validation losses without generating audio. R02 can proceed independently of the R07 enrollment choice.
 
 1. **Audit.** Follow the [review procedure](../experiments.md#review-the-split). Verify that source assignments reproduce S04's seed 2 proposal. Investigate and document any eligibility changes before freezing the split. Check sample rates and counts, sentence splits, enrollment candidates and summary coverage. Inspect a stratified sample of shared starts, interruptions and poor alignments, including same-speaker collisions. Record durations, exclusions and any speakers shared across splits.
 2. **Features.** Materialize continuous features and M1 indices once per source. Fit M1 priors and M3 statistics on unique training frames before windowing. Save source frame IDs and boundaries for R03.
@@ -668,8 +671,9 @@ Train S11’s head from scratch using R02 statistics. Count actual head draws se
 
 **Requires** R04, R05, R06  ·  **Spec** §4 free-running protocol
 
-1. **Pair prompts.** Verify all three returned bundles. Freeze a seeded set of 100 prompt IDs with separately authorized enrollment pairs, held-out summaries and per-prompt seeds. Prefer distinct summaries. Reuse is acceptable with a different enrollment pair or seed. Record the selection pool and reuse. Never use recorded Open Yap speakers as free-generation enrollments. Share raw prompts and control layout across systems, encoding each in its own representation.
-2. **Generate.** Use S13 and frozen S16 settings, defaulting to B=1 for quality. Save full text and uncut mono audio through the final segment. Preserve IDs and seeds on restart. Separate generation failures from recoverable infrastructure errors.
+1. **Select the enrollment dataset (open).** Choose an external corpus that allows its recordings to serve as voice prompts for conversation generation. Exclude Open Yap speakers from the enrollment pool. Record the corpus, revision and basis for permission before freezing the prompt set.
+2. **Pair prompts.** Verify all three returned bundles. Freeze a seeded set of 100 prompt IDs with external enrollment pairs, held-out Open Yap text summaries and per-prompt seeds. Prefer distinct summaries. Reuse is acceptable with a different enrollment pair or seed. Record the selection pool and reuse. Share raw prompts and control layout across systems, encoding each in its own representation.
+3. **Generate.** Start each conversation from scratch with S13 and frozen S16 settings, defaulting to B=1 for quality. Save full text and uncut mono audio through the final segment. Preserve IDs and seeds on restart. Separate generation failures from recoverable infrastructure errors.
 
 **Acceptance.** Reconcile 100 prompts per arm and 300 outcomes. For each success verify paired inputs, ≥2,250 frames, legal stop, exact sample count, prompt removal and a complete last segment. Investigate invalid or missing recordings. Report actual coverage without silently replacing difficult prompts or claiming partial sets are complete.
 
@@ -686,6 +690,7 @@ Train S11’s head from scratch using R02 statistics. Count actual head draws se
 - Report all six inference metrics with units, sample counts, failures and appropriate aggregations. Include both epoch endpoints, RIG curves and calibration comparisons.
 - Recompute WER from totals. Spot-check greedy assignments, ReDimNet2 pooling, UTMOSv2 segment means and both coverage ratios, perplexity and batch timing against raw evidence.
 - Distinguish reconstruction from generation quality. Explain speaker collapse, overlap and ASR effects, repetition and short-turn exclusions from naturalness. Compare whole systems. Avoid attributing gaps solely to independence or ranking fidelity by raw CE.
+- Before publishing any Open Yap audio, including codec reconstructions, obtain the authors’ [written consent](../specs/zfsq_training_free_sq_spec.md#open-yap-data-use).
 - Resolve discrepancies, link final results and update the global header.
 
 **Record** — [Pending](#stage-record).
